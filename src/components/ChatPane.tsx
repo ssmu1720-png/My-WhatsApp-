@@ -153,6 +153,50 @@ interface PendingAttachment {
 export interface StickerItem {
   id: string;
   url: string;
+  thumbUrl?: string;
+}
+
+function StickerPickerTile({
+  sticker,
+  disabled,
+  onSelect,
+}: {
+  sticker: StickerItem;
+  disabled: boolean;
+  onSelect: (st: StickerItem) => void;
+}) {
+  const [src, setSrc] = useState(sticker.url);
+  const [hidden, setHidden] = useState(false);
+
+  useEffect(() => {
+    setSrc(sticker.url);
+    setHidden(false);
+  }, [sticker.url, sticker.thumbUrl]);
+
+  if (hidden) return null;
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={() => onSelect(sticker)}
+      className="flex aspect-square items-center justify-center rounded-xl bg-[#f0f2f5] dark:bg-[#111b21] p-1.5 hover:scale-105 transition-transform disabled:opacity-50"
+      title="Send sticker"
+    >
+      <img
+        src={src}
+        alt="Sticker"
+        className="h-full w-full object-contain"
+        loading="lazy"
+        onError={() => {
+          if (sticker.thumbUrl && src !== sticker.thumbUrl) {
+            setSrc(sticker.thumbUrl);
+          } else {
+            setHidden(true);
+          }
+        }}
+      />
+    </button>
+  );
 }
 
 interface ChatPaneProps {
@@ -283,11 +327,15 @@ export function ChatPane({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sendingSticker, setSendingSticker] = useState(false);
   const [activePinIdx, setActivePinIdx] = useState(0);
+  const [visibleLimit, setVisibleLimit] = useState(60);
   const [smartReplies, setSmartReplies] = useState<string[]>([]);
   const [smartRepliesDismissedFor, setSmartRepliesDismissedFor] = useState<string | null>(null);
   const prevChatJidRef = useRef(chat.jid);
   const draftTextRef = useRef(draftText);
   draftTextRef.current = draftText;
+  const editingMsgIdRef = useRef<string | null>(null);
+  editingMsgIdRef.current = editingMsg?.id ?? null;
+  const freshCutoffRef = useRef<number>(Date.now() - 2000);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -321,23 +369,23 @@ export function ChatPane({
     setSelectMode(false);
     setSelectedIds([]);
     setActivePinIdx(0);
+    setVisibleLimit(60);
     setSmartReplies([]);
+    freshCutoffRef.current = Date.now() - 2000;
     if (prevChatJidRef.current !== chat.jid) {
       prevChatJidRef.current = chat.jid;
       setText(draftTextRef.current);
       setSmartRepliesDismissedFor(null);
     }
-    if (!focusMessageId) {
-      window.requestAnimationFrame(() => {
-        if (scrollRef.current) {
-          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-        }
-      });
-    }
+    window.requestAnimationFrame(() => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    });
     return () => {
       window.clearInterval(presenceInterval);
     };
-  }, [chat.jid, onSendPresence, focusMessageId]);
+  }, [chat.jid, onSendPresence]);
 
   const lastIncomingTextMsg = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -416,22 +464,52 @@ export function ChatPane({
     };
   }, []);
 
+  useEffect(() => {
+    if (!focusMessageId) return;
+    const idx = messages.findIndex((m) => m.id === focusMessageId);
+    if (idx >= 0) {
+      const needed = messages.length - idx + 15;
+      setVisibleLimit((prev) => (needed > prev ? needed : prev));
+    }
+  }, [focusMessageId, messages]);
+
+  const resolvedMessages = useMemo(() => {
+    if (!contacts || !chat.isGroup) return messages;
+    let changed = false;
+    const out = messages.map((m) => {
+      if (m.fromMe) return m;
+      const resolvedName = resolveContactName(m.senderJid, contacts, m.senderName);
+      if (resolvedName === m.senderName) return m;
+      changed = true;
+      return { ...m, senderName: resolvedName };
+    });
+    return changed ? out : messages;
+  }, [messages, contacts, chat.isGroup]);
+
   const messageMap = useMemo(() => {
     const map = new Map<string, ChatMessage>();
-    for (const m of messages) map.set(m.id, m);
+    for (const m of resolvedMessages) map.set(m.id, m);
     return map;
-  }, [messages]);
+  }, [resolvedMessages]);
 
   const visibleMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return messages;
-    return messages.filter(
+    if (!q) {
+      return resolvedMessages.length > visibleLimit
+        ? resolvedMessages.slice(-visibleLimit)
+        : resolvedMessages;
+    }
+    return resolvedMessages.filter(
       (m) =>
         m.text.toLowerCase().includes(q) ||
         m.senderName.toLowerCase().includes(q) ||
         (m.media?.fileName ?? '').toLowerCase().includes(q)
     );
-  }, [messages, searchQuery]);
+  }, [resolvedMessages, searchQuery, visibleLimit]);
+
+  const hiddenEarlierCount = searchQuery.trim()
+    ? 0
+    : Math.max(0, resolvedMessages.length - visibleMessages.length);
 
   const unreadDividerMsgId = useMemo(() => {
     if (initialUnreadCount <= 0 || searchQuery.trim()) return null;
@@ -912,7 +990,7 @@ export function ChatPane({
 
   const handleDeleteMsg = useCallback(
     (m: ChatMessage, forEveryone: boolean) => {
-      if (editingMsg?.id === m.id) {
+      if (editingMsgIdRef.current === m.id) {
         setEditingMsg(null);
         setText(draftTextRef.current);
       }
@@ -920,7 +998,7 @@ export function ChatPane({
         onError(err instanceof Error ? err.message : 'Failed to delete message.')
       );
     },
-    [chat.jid, editingMsg?.id, onDeleteMessage, onError]
+    [chat.jid, onDeleteMessage, onError]
   );
 
   const handleReactMsg = useCallback(
@@ -1272,12 +1350,30 @@ export function ChatPane({
         </div>
 
         {/* Fetch older history button */}
-        <div className="mb-3 flex justify-center">
+        <div className="mb-3 flex flex-wrap items-center justify-center gap-2">
+          {hiddenEarlierCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const el = scrollRef.current;
+                const prevHeight = el?.scrollHeight ?? 0;
+                const prevTop = el?.scrollTop ?? 0;
+                setVisibleLimit((n) => n + 60);
+                window.requestAnimationFrame(() => {
+                  if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full bg-black/65 px-3.5 py-1 text-[11px] font-medium text-white/95 hover:bg-black/80"
+            >
+              <span>Show {Math.min(60, hiddenEarlierCount)} earlier ({hiddenEarlierCount} hidden)</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={loadingOlder}
             onClick={() => {
               setLoadingOlder(true);
+              setVisibleLimit((n) => n + 80);
               void onLoadOlderMessages().finally(() => setLoadingOlder(false));
             }}
             className="inline-flex items-center gap-1.5 rounded-full bg-black/60 px-3.5 py-1 text-[11px] font-medium text-white/95 hover:bg-black/75 disabled:opacity-60"
@@ -1337,20 +1433,14 @@ export function ChatPane({
                 )}
 
                 <MessageBubble
-                  message={
-                    contacts && !msg.fromMe && chat.isGroup
-                      ? {
-                          ...msg,
-                          senderName: resolveContactName(msg.senderJid, contacts, msg.senderName),
-                        }
-                      : msg
-                  }
+                  message={msg}
                   quotedMessage={msg.quoted ? messageMap.get(msg.quoted.id) : undefined}
                   isGroup={chat.isGroup}
                   meJid={meJid}
                   showSenderName={showSenderName}
                   isFirstInGroup={isFirstInGroup}
                   isLastInGroup={isLastInGroup}
+                  isFresh={msg.timestamp >= freshCutoffRef.current}
                   selectMode={selectMode}
                   selected={selectedIdSet.has(msg.id)}
                   onToggleSelect={handleToggleSelect}
@@ -1722,21 +1812,12 @@ export function ChatPane({
                     ) : (
                       <div className="grid max-h-48 grid-cols-4 gap-2 overflow-y-auto wa-scroll pr-0.5">
                         {recentStickers.map((st) => (
-                          <button
+                          <StickerPickerTile
                             key={st.id}
-                            type="button"
+                            sticker={st}
                             disabled={sendingSticker}
-                            onClick={() => void handleSendExistingSticker(st)}
-                            className="flex aspect-square items-center justify-center rounded-xl bg-[#f0f2f5] dark:bg-[#111b21] p-1.5 hover:scale-105 transition-transform disabled:opacity-50"
-                            title="Send sticker"
-                          >
-                            <img
-                              src={st.url}
-                              alt="Sticker"
-                              className="h-full w-full object-contain"
-                              loading="lazy"
-                            />
-                          </button>
+                            onSelect={(s) => void handleSendExistingSticker(s)}
+                          />
                         ))}
                       </div>
                     )}

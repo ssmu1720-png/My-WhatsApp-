@@ -2,8 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import makeWASocket, {
   Browsers,
+  DEF_MEDIA_HOST,
   DisconnectReason,
+  downloadContentFromMessage,
   downloadMediaMessage,
+  downloadViewOnceMessage,
   fetchLatestBaileysVersion,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
@@ -17,11 +20,15 @@ import QRCode from 'qrcode';
 import {
   AUTH_DIR,
   LocalStore,
+  copyCachedMedia,
+  detectMimeFromBuffer,
   ensureDirs,
   findCachedMediaById,
+  findCachedThumbnailById,
   jidToPhone,
   safeHttpsUrl,
   saveMediaBuffer,
+  saveMediaThumbnail,
 } from './store.ts';
 import type {
   CallLogItem,
@@ -120,6 +127,93 @@ function unwrapMessageContent(raw: proto.IMessage | null | undefined): {
   return { content: cur, isViewOnce };
 }
 
+function toBufferMaybe(val: unknown): Buffer | undefined {
+  if (!val) return undefined;
+  if (Buffer.isBuffer(val)) return val;
+  if (val instanceof Uint8Array) return Buffer.from(val);
+  if (typeof val === 'string') {
+    try {
+      const buf = Buffer.from(val, 'base64');
+      return buf.length > 0 ? buf : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof val === 'object') {
+    const rec = val as Record<string, unknown>;
+    if (rec.type === 'Buffer' && Array.isArray(rec.data)) {
+      return Buffer.from(rec.data as number[]);
+    }
+    if (typeof rec.data === 'string') {
+      try {
+        return Buffer.from(rec.data, 'base64');
+      } catch {
+        return undefined;
+      }
+    }
+    const keys = Object.keys(rec);
+    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+      const arr = new Uint8Array(keys.length);
+      for (let i = 0; i < keys.length; i++) {
+        arr[i] = Number(rec[String(i)] ?? 0);
+      }
+      return Buffer.from(arr);
+    }
+  }
+  return undefined;
+}
+
+type DownloadMediaType = 'image' | 'video' | 'audio' | 'sticker' | 'document';
+
+function extractDownloadDescriptor(raw: WAMessage): {
+  mediaType: DownloadMediaType;
+  mediaObj: Record<string, unknown>;
+  mediaKey?: Buffer;
+  directPath?: string;
+  url?: string;
+  mimetype?: string;
+  fileName?: string;
+  isViewOnce: boolean;
+} | null {
+  const { content, isViewOnce } = unwrapMessageContent(raw.message);
+  if (!content) return null;
+
+  const candidates: Array<{ type: DownloadMediaType; obj: unknown; defaultMime: string }> = [
+    { type: 'image', obj: content.imageMessage, defaultMime: 'image/jpeg' },
+    { type: 'video', obj: content.videoMessage, defaultMime: 'video/mp4' },
+    { type: 'sticker', obj: content.stickerMessage, defaultMime: 'image/webp' },
+    { type: 'audio', obj: content.audioMessage, defaultMime: 'audio/ogg; codecs=opus' },
+    { type: 'document', obj: content.documentMessage, defaultMime: 'application/octet-stream' },
+  ];
+
+  for (const c of candidates) {
+    if (!c.obj || typeof c.obj !== 'object') continue;
+    const obj = c.obj as Record<string, unknown>;
+    const mediaKey = toBufferMaybe(obj.mediaKey);
+    const directPath =
+      typeof obj.directPath === 'string' && obj.directPath.startsWith('/')
+        ? obj.directPath
+        : undefined;
+    const url =
+      typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url) ? obj.url : undefined;
+    const mimetype =
+      typeof obj.mimetype === 'string' && obj.mimetype ? obj.mimetype : c.defaultMime;
+    const fileName =
+      typeof obj.fileName === 'string' && obj.fileName ? obj.fileName : undefined;
+    return {
+      mediaType: c.type,
+      mediaObj: obj,
+      mediaKey,
+      directPath,
+      url,
+      mimetype,
+      fileName,
+      isViewOnce,
+    };
+  }
+  return null;
+}
+
 function previewForMessage(kind: MessageKind, text: string, fileName?: string): string {
   switch (kind) {
     case 'image':
@@ -158,6 +252,9 @@ export class WhatsAppManager {
   private credsSaveQueue: Promise<void> = Promise.resolve();
   private avatarInFlight = new Map<string, Promise<string | null>>();
   private mediaInFlight = new Map<string, Promise<{ path: string; mime: string } | null>>();
+  private mediaPrefetchQueue: Array<{ id: string; chatJid?: string; isStatus?: boolean }> = [];
+  private mediaPrefetchActive = 0;
+  private mediaPrefetchQueued = new Set<string>();
 
   private connection: ConnectionSnapshot = {
     status: 'idle',
@@ -1075,6 +1172,8 @@ export class WhatsAppManager {
       kind = 'image';
       text = content.imageMessage.caption ?? '';
       contextInfo = content.imageMessage.contextInfo;
+      const savedThumb = saveMediaThumbnail(id, content.imageMessage.jpegThumbnail, 'image/jpeg');
+      const existingThumb = savedThumb ? savedThumb.url : findCachedThumbnailById(id) ? `/api/media/${encodeURIComponent(id)}?thumb=1` : undefined;
       media = {
         mimetype: content.imageMessage.mimetype ?? 'image/jpeg',
         width: content.imageMessage.width ?? undefined,
@@ -1082,11 +1181,14 @@ export class WhatsAppManager {
         fileSize: content.imageMessage.fileLength ? Number(content.imageMessage.fileLength) : undefined,
         hasDownloadable: true,
         url: findCachedMediaById(id) ? `/api/media/${encodeURIComponent(id)}` : undefined,
+        thumbUrl: existingThumb,
       };
     } else if (content.videoMessage) {
       kind = 'video';
       text = content.videoMessage.caption ?? '';
       contextInfo = content.videoMessage.contextInfo;
+      const savedThumb = saveMediaThumbnail(id, content.videoMessage.jpegThumbnail, 'image/jpeg');
+      const existingThumb = savedThumb ? savedThumb.url : findCachedThumbnailById(id) ? `/api/media/${encodeURIComponent(id)}?thumb=1` : undefined;
       media = {
         mimetype: content.videoMessage.mimetype ?? 'video/mp4',
         seconds: content.videoMessage.seconds ?? undefined,
@@ -1095,6 +1197,7 @@ export class WhatsAppManager {
         fileSize: content.videoMessage.fileLength ? Number(content.videoMessage.fileLength) : undefined,
         hasDownloadable: true,
         url: findCachedMediaById(id) ? `/api/media/${encodeURIComponent(id)}` : undefined,
+        thumbUrl: existingThumb,
       };
     } else if (content.audioMessage) {
       kind = 'audio';
@@ -1110,21 +1213,31 @@ export class WhatsAppManager {
     } else if (content.stickerMessage) {
       kind = 'sticker';
       contextInfo = content.stickerMessage.contextInfo;
+      const rawStickerThumb = content.stickerMessage.pngThumbnail;
+      const savedThumb = saveMediaThumbnail(id, rawStickerThumb, 'image/png');
+      const existingThumb = savedThumb ? savedThumb.url : findCachedThumbnailById(id) ? `/api/media/${encodeURIComponent(id)}?thumb=1` : undefined;
       media = {
         mimetype: content.stickerMessage.mimetype ?? 'image/webp',
+        width: content.stickerMessage.width ?? undefined,
+        height: content.stickerMessage.height ?? undefined,
+        fileSize: content.stickerMessage.fileLength ? Number(content.stickerMessage.fileLength) : undefined,
         hasDownloadable: true,
         url: findCachedMediaById(id) ? `/api/media/${encodeURIComponent(id)}` : undefined,
+        thumbUrl: existingThumb,
       };
     } else if (content.documentMessage) {
       kind = 'document';
       text = content.documentMessage.caption ?? '';
       contextInfo = content.documentMessage.contextInfo;
+      const savedThumb = saveMediaThumbnail(id, content.documentMessage.jpegThumbnail, 'image/jpeg');
+      const existingThumb = savedThumb ? savedThumb.url : findCachedThumbnailById(id) ? `/api/media/${encodeURIComponent(id)}?thumb=1` : undefined;
       media = {
         mimetype: content.documentMessage.mimetype ?? 'application/octet-stream',
         fileName: content.documentMessage.fileName ?? content.documentMessage.title ?? 'Document',
         fileSize: content.documentMessage.fileLength ? Number(content.documentMessage.fileLength) : undefined,
         hasDownloadable: true,
         url: findCachedMediaById(id) ? `/api/media/${encodeURIComponent(id)}` : undefined,
+        thumbUrl: existingThumb,
       };
     } else if (
       content.pollCreationMessage ||
@@ -1274,25 +1387,26 @@ export class WhatsAppManager {
       payload: { chatJid: remoteJid, messages: [stored] },
     });
 
-    // Persist raw media message metadata & pre-cache small recent media so photos/videos/stickers open immediately
+    // Persist raw media message metadata & throttle background pre-caching so photos/videos/stickers/docs open reliably
     if (
       media &&
-      (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'sticker')
+      (kind === 'image' ||
+        kind === 'video' ||
+        kind === 'audio' ||
+        kind === 'sticker' ||
+        kind === 'document')
     ) {
       this.store.recordRawMediaMessage(id, raw);
-      const isRecent = Date.now() - timestamp < 24 * 60 * 60 * 1000;
-      const smallEnough = !media.fileSize || media.fileSize <= 12 * 1024 * 1024;
-      if (isRecent && smallEnough && !media.url && !findCachedMediaById(id)) {
-        void this.getOrDownloadMedia(id).then((found) => {
-          if (found) {
-            const latest = this.store.findMessage(id, remoteJid);
-            if (latest?.media && !latest.media.url) {
-              latest.media = { ...latest.media, url: `/api/media/${encodeURIComponent(id)}` };
-              this.store.upsertMessage(latest);
-              this.emit({ type: 'messages:update', payload: [latest] });
-            }
-          }
-        });
+      const ageMs = Date.now() - timestamp;
+      const isPrefetchable =
+        kind === 'sticker'
+          ? ageMs < 7 * 24 * 60 * 60 * 1000
+          : kind === 'image'
+            ? ageMs < 3 * 24 * 60 * 60 * 1000
+            : (kind === 'video' || kind === 'audio') && ageMs < 24 * 60 * 60 * 1000;
+      const smallEnough = !media.fileSize || media.fileSize <= 14 * 1024 * 1024;
+      if (isPrefetchable && smallEnough && !media.url && !findCachedMediaById(id)) {
+        this.enqueueMediaPrefetch(id, remoteJid, false);
       }
     }
   }
@@ -1346,6 +1460,15 @@ export class WhatsAppManager {
     }
     if (!kind) return;
 
+    let thumbUrl: string | undefined;
+    if (content.imageMessage?.jpegThumbnail) {
+      thumbUrl = saveMediaThumbnail(id, content.imageMessage.jpegThumbnail, 'image/jpeg')?.url;
+    } else if (content.videoMessage?.jpegThumbnail) {
+      thumbUrl = saveMediaThumbnail(id, content.videoMessage.jpegThumbnail, 'image/jpeg')?.url;
+    } else if (findCachedThumbnailById(id)) {
+      thumbUrl = `/api/media/${encodeURIComponent(id)}?thumb=1`;
+    }
+
     const item: StatusItem = {
       id,
       authorJid,
@@ -1359,6 +1482,7 @@ export class WhatsAppManager {
       isVoiceNote,
       seconds,
       mediaUrl: kind !== 'text' ? `/api/media/${encodeURIComponent(id)}` : undefined,
+      thumbUrl,
       fromMe: Boolean(raw.key.fromMe),
       viewed: Boolean(raw.key.fromMe),
     };
@@ -1371,7 +1495,7 @@ export class WhatsAppManager {
       this.store.recordRawMediaMessage(id, raw);
       const isRecent = Date.now() - item.timestamp < 24 * 60 * 60 * 1000;
       if (isRecent && !findCachedMediaById(id)) {
-        void this.getOrDownloadMedia(id);
+        this.enqueueMediaPrefetch(id, undefined, true);
       }
     }
   }
@@ -1545,7 +1669,11 @@ export class WhatsAppManager {
     }
     const msgId = sent?.key?.id ?? `local_${Date.now()}`;
     if (sent) {
-      this.store.rawMessages.set(msgId, sent);
+      if (localMediaBuffer) {
+        this.store.recordRawMediaMessage(msgId, sent);
+      } else {
+        this.store.rawMessages.set(msgId, sent);
+      }
     }
 
     let mediaUrl: string | undefined;
@@ -1665,7 +1793,14 @@ export class WhatsAppManager {
         if (raw) {
           const forwarded = await sock.sendMessage(targetJid, { forward: raw });
           const newId = forwarded?.key?.id ?? `fwd_${Date.now()}_${sentCount}`;
-          if (forwarded) this.store.rawMessages.set(newId, forwarded);
+          if (forwarded) {
+            if (msg.media) {
+              this.store.recordRawMediaMessage(newId, forwarded);
+            } else {
+              this.store.rawMessages.set(newId, forwarded);
+            }
+          }
+          const copiedMedia = msg.media ? copyCachedMedia(msgId, newId) : null;
           const stored: ChatMessage = {
             ...msg,
             id: newId,
@@ -1676,6 +1811,15 @@ export class WhatsAppManager {
             timestamp: Date.now(),
             ack: 'sent',
             quoted: undefined,
+            media: msg.media
+              ? {
+                  ...msg.media,
+                  url: copiedMedia?.url ?? msg.media.url,
+                  thumbUrl: findCachedThumbnailById(newId)
+                    ? `/api/media/${encodeURIComponent(newId)}?thumb=1`
+                    : msg.media.thumbUrl,
+                }
+              : undefined,
             reactions: [],
             forwarded: true,
           };
@@ -2300,7 +2444,55 @@ export class WhatsAppManager {
     return task;
   }
 
-  public async getOrDownloadMedia(id: string): Promise<{ path: string; mime: string } | null> {
+  private enqueueMediaPrefetch(id: string, chatJid?: string, isStatus = false): void {
+    const cleanId = id.replace(/\.[^/.]+$/, '');
+    if (this.mediaPrefetchQueued.has(cleanId) || this.mediaInFlight.has(cleanId)) return;
+    if (this.mediaPrefetchQueue.length > 150) return;
+    this.mediaPrefetchQueued.add(cleanId);
+    this.mediaPrefetchQueue.push({ id: cleanId, chatJid, isStatus });
+    this.pumpMediaPrefetchQueue();
+  }
+
+  private pumpMediaPrefetchQueue(): void {
+    while (this.mediaPrefetchActive < 4 && this.mediaPrefetchQueue.length > 0) {
+      const next = this.mediaPrefetchQueue.shift()!;
+      this.mediaPrefetchActive += 1;
+      void this.getOrDownloadMedia(next.id, { chatJid: next.chatJid })
+        .catch(() => null)
+        .finally(() => {
+          this.mediaPrefetchActive -= 1;
+          this.mediaPrefetchQueued.delete(next.id);
+          this.pumpMediaPrefetchQueue();
+        });
+    }
+  }
+
+  public getMediaThumbnail(id: string): { path: string; mime: string } | null {
+    const cleanId = id.replace(/\.[^/.]+$/, '');
+    return findCachedThumbnailById(id) ?? (cleanId !== id ? findCachedThumbnailById(cleanId) : null);
+  }
+
+  public hasRawMedia(id: string): boolean {
+    const cleanId = id.replace(/\.[^/.]+$/, '');
+    return Boolean(this.store.rawMessages.get(id) ?? this.store.rawMessages.get(cleanId));
+  }
+
+  public isReconnecting(): boolean {
+    return this.connection.status === 'connecting' || this.connection.status === 'idle';
+  }
+
+  private async streamToBuffer(stream: AsyncIterable<Uint8Array | Buffer>): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+
+  public async getOrDownloadMedia(
+    id: string,
+    opts?: { chatJid?: string }
+  ): Promise<{ path: string; mime: string } | null> {
     const cleanId = id.replace(/\.[^/.]+$/, '');
     const cached = findCachedMediaById(id) ?? (cleanId !== id ? findCachedMediaById(cleanId) : null);
     if (cached) return cached;
@@ -2310,51 +2502,147 @@ export class WhatsAppManager {
 
     const raw = (this.store.rawMessages.get(id) ??
       this.store.rawMessages.get(cleanId)) as WAMessage | undefined;
-    if (!raw || !this.sock) return null;
+    if (!raw) return null;
 
     const task = (async () => {
-      const tryDownload = async (withReupload: boolean): Promise<Buffer | null> => {
-        const buffer = await downloadMediaMessage(
-          raw,
-          'buffer',
-          {},
-          withReupload && this.sock
-            ? {
-                logger: silentLogger,
-                reuploadRequest: this.sock.updateMediaMessage,
-              }
-            : undefined
-        );
-        return Buffer.isBuffer(buffer) ? buffer : null;
+      const desc = extractDownloadDescriptor(raw);
+      const notifyUpdated = (savedUrl: string, detectedMime: string) => {
+        const storedMsg = this.store.findMessage(cleanId, opts?.chatJid);
+        if (storedMsg?.media) {
+          const nextUrl = `/api/media/${encodeURIComponent(cleanId)}`;
+          if (storedMsg.media.url !== nextUrl || (detectedMime && storedMsg.media.mimetype !== detectedMime)) {
+            storedMsg.media = {
+              ...storedMsg.media,
+              url: savedUrl ? nextUrl : storedMsg.media.url,
+              mimetype: detectedMime && detectedMime !== 'application/octet-stream'
+                ? detectedMime
+                : storedMsg.media.mimetype,
+            };
+            this.store.upsertMessage(storedMsg);
+            this.emit({ type: 'messages:update', payload: [storedMsg] });
+          }
+        }
       };
+
+      const saveAndReturn = (buffer: Buffer | null): { path: string; mime: string } | null => {
+        if (!buffer || buffer.length === 0) return null;
+        const storedMsg = this.store.findMessage(cleanId, opts?.chatJid);
+        const hintMime =
+          desc?.mimetype ||
+          storedMsg?.media?.mimetype ||
+          (storedMsg?.kind === 'sticker' ? 'image/webp' : 'application/octet-stream');
+        const detectedMime = detectMimeFromBuffer(buffer, hintMime);
+        const fileName = desc?.fileName ?? storedMsg?.media?.fileName ?? undefined;
+        const saved = saveMediaBuffer(cleanId, buffer, detectedMime, fileName);
+        if (!saved) return null;
+        notifyUpdated(saved.url, detectedMime);
+        return findCachedMediaById(saved.fileName);
+      };
+
+      const reuploadCtx = this.sock
+        ? {
+            logger: silentLogger,
+            reuploadRequest: this.sock.updateMediaMessage,
+          }
+        : undefined;
 
       try {
         let buffer: Buffer | null = null;
-        try {
-          buffer = await tryDownload(true);
-        } catch (firstErr) {
-          console.warn(
-            `[media] reupload download failed for ${cleanId}, retrying direct:`,
-            (firstErr as Error)?.message ?? firstErr
-          );
-          buffer = await tryDownload(false);
+
+        // 1. Direct download via directPath on mmg.whatsapp.net (works even if `url` is missing or on a.whatsapp.net, and even before socket finishes reconnecting)
+        if (desc?.directPath && desc.mediaKey) {
+          try {
+            const stream = await downloadContentFromMessage(
+              {
+                mediaKey: desc.mediaKey,
+                directPath: desc.directPath,
+                url: undefined,
+              },
+              desc.mediaType,
+              { host: DEF_MEDIA_HOST } as never
+            );
+            const candidate = await this.streamToBuffer(stream);
+            if (candidate.length > 0) buffer = candidate;
+          } catch {
+            // Fall through to next strategy
+          }
         }
-        if (!buffer || buffer.length === 0) return null;
-        const { content } = unwrapMessageContent(raw.message);
-        const storedMsg = this.store.findMessage(cleanId);
-        const mime =
-          content?.imageMessage?.mimetype ||
-          content?.videoMessage?.mimetype ||
-          content?.audioMessage?.mimetype ||
-          content?.stickerMessage?.mimetype ||
-          content?.documentMessage?.mimetype ||
-          storedMsg?.media?.mimetype ||
-          'application/octet-stream';
-        const fileName =
-          content?.documentMessage?.fileName ?? storedMsg?.media?.fileName ?? undefined;
-        const saved = saveMediaBuffer(cleanId, buffer, mime, fileName);
-        if (!saved) return null;
-        return findCachedMediaById(saved.fileName);
+
+        // 2. View-once recovery helper (requests sender reupload if URL/directPath missing)
+        if (!buffer && desc?.isViewOnce && this.sock) {
+          try {
+            const vo = await downloadViewOnceMessage(raw, 'buffer', {}, reuploadCtx);
+            if (Buffer.isBuffer(vo) && vo.length > 0) buffer = vo;
+          } catch {
+            // Fall through
+          }
+        }
+
+        // 3. Standard Baileys downloadMediaMessage with reupload fallback (handles expired links when socket is open)
+        if (!buffer && this.sock) {
+          try {
+            const dl = await downloadMediaMessage(raw, 'buffer', {}, reuploadCtx);
+            if (Buffer.isBuffer(dl) && dl.length > 0) buffer = dl;
+          } catch (err) {
+            console.warn(
+              `[media] downloadMediaMessage failed for ${cleanId}:`,
+              (err as Error)?.message ?? err
+            );
+          }
+        }
+
+        // 4. Direct URL fallback (for messages that carry a valid CDN URL without directPath)
+        if (!buffer && desc?.url && desc.mediaKey) {
+          try {
+            const stream = await downloadContentFromMessage(
+              {
+                mediaKey: desc.mediaKey,
+                directPath: desc.directPath,
+                url: desc.url,
+              },
+              desc.mediaType,
+              {}
+            );
+            const candidate = await this.streamToBuffer(stream);
+            if (candidate.length > 0) buffer = candidate;
+          } catch {
+            // Fall through
+          }
+        }
+
+        // 5. Explicit reupload request via socket if still missing (refreshes stale CDN URLs/directPath for older photos/stickers)
+        if (!buffer && this.sock && typeof this.sock.updateMediaMessage === 'function') {
+          try {
+            const refreshed = await this.sock.updateMediaMessage(raw);
+            if (refreshed) {
+              this.store.recordRawMediaMessage(cleanId, refreshed);
+              const refreshedDesc = extractDownloadDescriptor(refreshed);
+              if (refreshedDesc?.directPath && refreshedDesc.mediaKey) {
+                const stream = await downloadContentFromMessage(
+                  {
+                    mediaKey: refreshedDesc.mediaKey,
+                    directPath: refreshedDesc.directPath,
+                    url: refreshedDesc.url,
+                  },
+                  refreshedDesc.mediaType,
+                  { host: DEF_MEDIA_HOST } as never
+                );
+                const candidate = await this.streamToBuffer(stream);
+                if (candidate.length > 0) buffer = candidate;
+              } else {
+                const dl = await downloadMediaMessage(refreshed, 'buffer', {}, undefined);
+                if (Buffer.isBuffer(dl) && dl.length > 0) buffer = dl;
+              }
+            }
+          } catch (err) {
+            console.warn(
+              `[media] reupload fallback failed for ${cleanId}:`,
+              (err as Error)?.message ?? err
+            );
+          }
+        }
+
+        return saveAndReturn(buffer);
       } catch (err) {
         console.warn(`[media] failed to download ${cleanId}:`, (err as Error)?.message ?? err);
         return null;

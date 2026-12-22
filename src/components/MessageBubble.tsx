@@ -225,6 +225,7 @@ interface MessageBubbleProps {
   showSenderName: boolean;
   isFirstInGroup?: boolean;
   isLastInGroup?: boolean;
+  isFresh?: boolean;
   selectMode?: boolean;
   selected?: boolean;
   onToggleSelect?: (id: string) => void;
@@ -251,6 +252,42 @@ interface MessageBubbleProps {
 const URL_REGEX = /https?:\/\/[^\s<>'"]+/i;
 const TRANSLATE_LANGS = ['English', 'Spanish', 'French', 'Swahili', 'Arabic', 'Portuguese', 'German', 'Hindi'];
 const previewMemoryCache = new Map<string, LinkPreviewData | null>();
+const MAX_CONCURRENT_PREVIEWS = 2;
+let activePreviewFetches = 0;
+const previewQueue: Array<() => void> = [];
+
+function enqueueLinkPreview(
+  url: string,
+  fetcher: (u: string) => Promise<LinkPreviewData>
+): Promise<LinkPreviewData | null> {
+  if (previewMemoryCache.has(url)) {
+    return Promise.resolve(previewMemoryCache.get(url) ?? null);
+  }
+  return new Promise((resolve) => {
+    const run = () => {
+      activePreviewFetches += 1;
+      fetcher(url)
+        .then((data) => {
+          previewMemoryCache.set(url, data);
+          resolve(data);
+        })
+        .catch(() => {
+          previewMemoryCache.set(url, null);
+          resolve(null);
+        })
+        .finally(() => {
+          activePreviewFetches -= 1;
+          const next = previewQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activePreviewFetches < MAX_CONCURRENT_PREVIEWS) {
+      run();
+    } else {
+      previewQueue.push(run);
+    }
+  });
+}
 
 export const MessageBubble = memo(function MessageBubble({
   message,
@@ -260,6 +297,7 @@ export const MessageBubble = memo(function MessageBubble({
   showSenderName,
   isFirstInGroup = true,
   isLastInGroup = true,
+  isFresh = false,
   selectMode = false,
   selected = false,
   onToggleSelect,
@@ -287,6 +325,10 @@ export const MessageBubble = memo(function MessageBubble({
   const [mediaFailed, setMediaFailed] = useState(false);
   const [mediaLoaded, setMediaLoaded] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const [autoRetryDone, setAutoRetryDone] = useState(0);
+  const [quotedThumbFailed, setQuotedThumbFailed] = useState(false);
+  const [audioFailed, setAudioFailed] = useState(false);
+  const [thumbFailed, setThumbFailed] = useState(false);
   const [linkPreview, setLinkPreview] = useState<LinkPreviewData | null>(null);
   const [translateOpen, setTranslateOpen] = useState(false);
   const [translatedText, setTranslatedText] = useState<string | null>(null);
@@ -302,6 +344,7 @@ export const MessageBubble = memo(function MessageBubble({
   const prevEditedAtRef = useRef<number | undefined>(message.editedAt);
   const burstTimerRef = useRef<number | null>(null);
   const flashTimerRef = useRef<number | null>(null);
+  const mediaRetryTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const prev = prevEditedAtRef.current;
@@ -317,6 +360,7 @@ export const MessageBubble = memo(function MessageBubble({
     return () => {
       if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
       if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+      if (mediaRetryTimerRef.current) window.clearTimeout(mediaRetryTimerRef.current);
     };
   }, []);
 
@@ -346,14 +390,9 @@ export const MessageBubble = memo(function MessageBubble({
       return;
     }
     let cancelled = false;
-    void onFetchLinkPreview(firstUrl)
-      .then((data) => {
-        previewMemoryCache.set(firstUrl, data);
-        if (!cancelled) setLinkPreview(data);
-      })
-      .catch(() => {
-        previewMemoryCache.set(firstUrl, null);
-      });
+    void enqueueLinkPreview(firstUrl, onFetchLinkPreview).then((data) => {
+      if (!cancelled) setLinkPreview(data);
+    });
     return () => {
       cancelled = true;
     };
@@ -392,15 +431,46 @@ export const MessageBubble = memo(function MessageBubble({
   const baseMediaSrc =
     message.media?.url && isSafeUrl(message.media.url)
       ? message.media.url
-      : message.media?.hasDownloadable
+      : message.media?.hasDownloadable ||
+          message.kind === 'sticker' ||
+          message.kind === 'image' ||
+          message.kind === 'video'
         ? `/api/media/${encodeURIComponent(message.id)}`
         : null;
+
+  const safeThumbSrc =
+    message.media?.thumbUrl && isSafeUrl(message.media.thumbUrl) && !thumbFailed
+      ? message.media.thumbUrl
+      : null;
 
   useEffect(() => {
     setMediaFailed(false);
     setMediaLoaded(false);
+    setAudioFailed(false);
+    setThumbFailed(false);
     setRetryCount(0);
+    setAutoRetryDone(0);
+    if (mediaRetryTimerRef.current) {
+      window.clearTimeout(mediaRetryTimerRef.current);
+      mediaRetryTimerRef.current = null;
+    }
   }, [message.id, baseMediaSrc]);
+
+  const handleMediaError = () => {
+    if (autoRetryDone < 2 && baseMediaSrc) {
+      const nextAttempt = autoRetryDone + 1;
+      const delayMs = nextAttempt === 1 ? 1400 : 3200;
+      setAutoRetryDone(nextAttempt);
+      if (mediaRetryTimerRef.current) window.clearTimeout(mediaRetryTimerRef.current);
+      mediaRetryTimerRef.current = window.setTimeout(() => {
+        setMediaFailed(false);
+        setMediaLoaded(false);
+        setRetryCount((n) => n + 1);
+      }, delayMs);
+      return;
+    }
+    setMediaFailed(true);
+  };
 
   const mediaSrc = baseMediaSrc
     ? retryCount > 0
@@ -420,11 +490,18 @@ export const MessageBubble = memo(function MessageBubble({
     if (quotedMessage.media?.url && isSafeUrl(quotedMessage.media.url)) {
       return quotedMessage.media.url;
     }
+    if (quotedMessage.media?.thumbUrl && isSafeUrl(quotedMessage.media.thumbUrl)) {
+      return quotedMessage.media.thumbUrl;
+    }
     if (quotedMessage.media?.hasDownloadable) {
       return `/api/media/${encodeURIComponent(quotedMessage.id)}`;
     }
     return null;
   }, [quotedMessage]);
+
+  useEffect(() => {
+    setQuotedThumbFailed(false);
+  }, [quotedMediaSrc]);
 
   const isVoiceNote =
     message.kind === 'audio' &&
@@ -562,7 +639,7 @@ export const MessageBubble = memo(function MessageBubble({
         isOut ? 'justify-end' : 'justify-start'
       } ${groupedReactions.length > 0 ? 'mb-[16px]' : isLastInGroup ? 'mb-[10px]' : 'mb-[3px]'} ${
         isFirstInGroup ? 'mt-0.5' : ''
-      } ${isOut ? 'animate-msg-in-out' : 'animate-msg-in-in'}`}
+      } ${isFresh ? (isOut ? 'animate-msg-in-out' : 'animate-msg-in-in') : ''}`}
     >
       {selectMode && (
         <button
@@ -1013,10 +1090,11 @@ export const MessageBubble = memo(function MessageBubble({
                   >
                     {message.quoted.senderName}
                   </p>
-                  {quotedMediaSrc && quotedMessage?.kind === 'sticker' ? (
+                  {quotedMediaSrc && !quotedThumbFailed && quotedMessage?.kind === 'sticker' ? (
                     <img
                       src={quotedMediaSrc}
                       alt="Quoted sticker"
+                      onError={() => setQuotedThumbFailed(true)}
                       className="mt-1 h-12 w-12 rounded-md object-contain"
                     />
                   ) : (
@@ -1031,10 +1109,11 @@ export const MessageBubble = memo(function MessageBubble({
                     </p>
                   )}
                 </div>
-                {quotedMediaSrc && quotedMessage?.kind !== 'sticker' && (
+                {quotedMediaSrc && !quotedThumbFailed && quotedMessage?.kind !== 'sticker' && (
                   <img
                     src={quotedMediaSrc}
                     alt="Quoted media"
+                    onError={() => setQuotedThumbFailed(true)}
                     className="h-14 w-14 shrink-0 object-cover"
                   />
                 )}
@@ -1071,28 +1150,71 @@ export const MessageBubble = memo(function MessageBubble({
                       e.stopPropagation();
                       onOpenMedia(message);
                     }}
-                    className="block rounded-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--wa-accent)] transition-transform hover:scale-[1.04] active:scale-[0.98]"
+                    className="relative block h-36 w-36 sm:h-40 sm:w-40 rounded-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--wa-accent)] transition-transform hover:scale-[1.04] active:scale-[0.98]"
                     title="View sticker"
                     aria-label="View sticker"
                   >
+                    {!mediaLoaded && (
+                      safeThumbSrc ? (
+                        <img
+                          src={safeThumbSrc}
+                          alt=""
+                          aria-hidden="true"
+                          onError={() => setThumbFailed(true)}
+                          className="absolute inset-0 h-full w-full object-contain opacity-80 blur-[1px]"
+                        />
+                      ) : (
+                        <div className="absolute inset-3 rounded-2xl bg-black/15 dark:bg-white/10 animate-pulse" />
+                      )
+                    )}
                     <img
+                      key={mediaSrc}
                       src={mediaSrc}
                       alt="Sticker"
-                      onError={() => setMediaFailed(true)}
-                      className="h-36 w-36 sm:h-40 sm:w-40 object-contain drop-shadow-[0_2px_6px_rgba(0,0,0,0.28)]"
+                      onLoad={() => setMediaLoaded(true)}
+                      onError={handleMediaError}
+                      className={`h-full w-full object-contain drop-shadow-[0_2px_6px_rgba(0,0,0,0.28)] transition-opacity duration-200 ${
+                        mediaLoaded ? 'opacity-100' : 'opacity-0'
+                      }`}
                       loading="lazy"
+                      decoding="async"
                     />
                   </button>
+                ) : safeThumbSrc ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMediaFailed(false);
+                      setMediaLoaded(false);
+                      setAutoRetryDone(0);
+                      setRetryCount((n) => n + 1);
+                    }}
+                    className="relative flex h-36 w-36 sm:h-40 sm:w-40 items-center justify-center rounded-2xl focus:outline-none"
+                    title="Tap to reload full sticker"
+                  >
+                    <img
+                      src={safeThumbSrc}
+                      alt="Sticker preview"
+                      onError={() => setThumbFailed(true)}
+                      className="h-full w-full object-contain drop-shadow-[0_2px_6px_rgba(0,0,0,0.28)]"
+                    />
+                    <span className="absolute bottom-1 right-1 inline-flex h-6 w-6 items-center justify-center rounded-full bg-black/65 text-white shadow">
+                      <RotateCcw size={11} />
+                    </span>
+                  </button>
                 ) : (
-                  <div className="flex h-32 w-32 flex-col items-center justify-center rounded-2xl bg-black/45 text-white/85 text-xs gap-2 p-2">
+                  <div className="flex h-32 w-32 flex-col items-center justify-center rounded-2xl bg-black/45 text-white/85 text-xs gap-2 p-2 text-center">
                     <ImageOff size={20} />
-                    <span>Sticker unavailable</span>
+                    <span>Sticker preview unavailable</span>
                     {baseMediaSrc && (
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           setMediaFailed(false);
+                          setMediaLoaded(false);
+                          setAutoRetryDone(0);
                           setRetryCount((n) => n + 1);
                         }}
                         className="inline-flex items-center gap-1 rounded-full bg-white/15 hover:bg-white/25 px-2.5 py-0.5 text-[10.5px] font-medium text-white"
@@ -1121,13 +1243,24 @@ export const MessageBubble = memo(function MessageBubble({
                   className="relative block w-full overflow-hidden rounded-[12px] bg-black/10 dark:bg-white/5"
                 >
                   {!mediaLoaded && (
-                    <div className="absolute inset-0 animate-pulse bg-black/10 dark:bg-white/10" />
+                    safeThumbSrc ? (
+                      <img
+                        src={safeThumbSrc}
+                        alt=""
+                        aria-hidden="true"
+                        onError={() => setThumbFailed(true)}
+                        className="absolute inset-0 h-full w-full object-cover blur-sm scale-105"
+                      />
+                    ) : (
+                      <div className="absolute inset-0 animate-pulse bg-black/10 dark:bg-white/10" />
+                    )
                   )}
                   <img
+                    key={mediaSrc}
                     src={mediaSrc}
                     alt={message.text || 'Shared photo'}
                     onLoad={() => setMediaLoaded(true)}
-                    onError={() => setMediaFailed(true)}
+                    onError={handleMediaError}
                     className={`max-h-80 w-full min-w-[205px] max-w-[330px] object-cover transition-opacity duration-200 ${
                       mediaLoaded ? 'opacity-100' : 'opacity-0'
                     }`}
@@ -1151,11 +1284,13 @@ export const MessageBubble = memo(function MessageBubble({
             ) : message.kind === 'video' && mediaSrc && !mediaFailed ? (
               <div className="relative">
                 <video
+                  key={mediaSrc}
                   src={mediaSrc}
+                  poster={safeThumbSrc ?? undefined}
                   controls
                   playsInline
                   preload="metadata"
-                  onError={() => setMediaFailed(true)}
+                  onError={handleMediaError}
                   className="max-h-80 w-full min-w-[225px] max-w-[340px] rounded-[12px] bg-black"
                 />
                 {!selectMode && (
@@ -1180,46 +1315,90 @@ export const MessageBubble = memo(function MessageBubble({
                 )}
               </div>
             ) : (message.kind === 'image' || message.kind === 'video') && (mediaFailed || !mediaSrc) ? (
-              <div className="flex min-w-[225px] items-center justify-between gap-3 rounded-xl bg-black/10 dark:bg-white/10 px-3 py-2.5 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
-                  <ImageOff size={17} className="shrink-0 opacity-75" />
-                  <span className="truncate">
-                    {message.kind === 'video' ? 'Video unavailable' : 'Photo unavailable'}
-                  </span>
-                </div>
-                {baseMediaSrc && (
-                  <div className="flex items-center gap-1.5 shrink-0">
+              safeThumbSrc ? (
+                <div className="relative overflow-hidden rounded-[12px] min-w-[215px] max-w-[330px]">
+                  <img
+                    src={safeThumbSrc}
+                    alt={message.text || (message.kind === 'video' ? 'Video preview' : 'Photo preview')}
+                    onError={() => setThumbFailed(true)}
+                    className="max-h-72 w-full object-cover blur-[2px] brightness-75"
+                  />
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/25 p-3 text-white">
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         setMediaFailed(false);
                         setMediaLoaded(false);
+                        setAutoRetryDone(0);
                         setRetryCount((n) => n + 1);
                       }}
-                      className="inline-flex items-center gap-1 rounded-full bg-black/15 dark:bg-white/15 hover:bg-black/25 dark:hover:bg-white/25 px-2.5 py-1 text-[11px] font-medium"
+                      className="inline-flex items-center gap-1.5 rounded-full bg-black/65 hover:bg-black/80 px-3.5 py-1.5 text-xs font-semibold shadow"
                     >
-                      <RotateCcw size={11} />
-                      <span>Retry</span>
+                      <RotateCcw size={12} />
+                      <span>Tap to load {message.kind === 'video' ? 'video' : 'photo'}</span>
                     </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex min-w-[225px] items-center justify-between gap-3 rounded-xl bg-black/10 dark:bg-white/10 px-3 py-2.5 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ImageOff size={17} className="shrink-0 opacity-75" />
+                    <span className="truncate">
+                      {message.kind === 'video' ? 'Video unavailable' : 'Photo unavailable'}
+                    </span>
+                  </div>
+                  {baseMediaSrc && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setMediaFailed(false);
+                          setMediaLoaded(false);
+                          setAutoRetryDone(0);
+                          setRetryCount((n) => n + 1);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full bg-black/15 dark:bg-white/15 hover:bg-black/25 dark:hover:bg-white/25 px-2.5 py-1 text-[11px] font-medium"
+                      >
+                        <RotateCcw size={11} />
+                        <span>Retry</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenMedia(message);
+                        }}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-black/10 dark:bg-white/10 hover:bg-black/20"
+                        title="Open in viewer"
+                        aria-label="Open in viewer"
+                      >
+                        <Maximize2 size={11} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            ) : message.kind === 'audio' && mediaSrc ? (
+              <div>
+                {audioFailed ? (
+                  <div className="flex min-w-[220px] items-center justify-between gap-2 rounded-xl bg-black/10 dark:bg-white/10 px-3 py-2 text-xs">
+                    <span className="truncate">Audio unavailable</span>
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onOpenMedia(message);
+                        setAudioFailed(false);
+                        setRetryCount((n) => n + 1);
                       }}
-                      className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-black/10 dark:bg-white/10 hover:bg-black/20"
-                      title="Open in viewer"
-                      aria-label="Open in viewer"
+                      className="inline-flex items-center gap-1 rounded-full bg-black/15 dark:bg-white/15 px-2.5 py-1 text-[11px] font-medium"
                     >
-                      <Maximize2 size={11} />
+                      <RotateCcw size={11} />
+                      <span>Retry</span>
                     </button>
                   </div>
-                )}
-              </div>
-            ) : message.kind === 'audio' && mediaSrc ? (
-              <div>
-                {isVoiceNote ? (
+                ) : isVoiceNote ? (
                   <VoiceNotePlayer
                     src={mediaSrc}
                     seed={message.senderJid || message.id}
@@ -1228,7 +1407,13 @@ export const MessageBubble = memo(function MessageBubble({
                   />
                 ) : (
                   <div className="flex min-w-[240px] flex-col gap-1 py-1 pr-1">
-                    <audio src={mediaSrc} controls preload="metadata" className="h-9 w-full max-w-[270px]" />
+                    <audio
+                      src={mediaSrc}
+                      controls
+                      preload="metadata"
+                      onError={() => setAudioFailed(true)}
+                      className="h-9 w-full max-w-[270px]"
+                    />
                   </div>
                 )}
                 {onTranscribe && (

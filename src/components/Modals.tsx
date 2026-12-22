@@ -1336,10 +1336,15 @@ export function MediaLightbox({
   const hasPrev = currentIdx > 0 && Boolean(onSelectMessage);
   const hasNext = currentIdx >= 0 && currentIdx < mediaList.length - 1 && Boolean(onSelectMessage);
 
+  const [autoRetryDone, setAutoRetryDone] = useState(0);
+  const [thumbFailed, setThumbFailed] = useState(false);
+
   useEffect(() => {
     setLoading(true);
     setFailed(false);
     setRetryCount(0);
+    setAutoRetryDone(0);
+    setThumbFailed(false);
     setZoomed(false);
   }, [message.id]);
 
@@ -1359,7 +1364,25 @@ export function MediaLightbox({
   const rawSrc = message.media?.url || `/api/media/${encodeURIComponent(message.id)}`;
   const baseSrc = isSafeUrl(rawSrc) ? rawSrc : `/api/media/${encodeURIComponent(message.id)}`;
   const src = retryCount > 0 ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}r=${retryCount}` : baseSrc;
+  const safeThumbSrc =
+    message.media?.thumbUrl && isSafeUrl(message.media.thumbUrl) && !thumbFailed
+      ? message.media.thumbUrl
+      : null;
   const isSticker = message.kind === 'sticker';
+
+  const handleLoadError = () => {
+    if (autoRetryDone < 1) {
+      setAutoRetryDone(1);
+      window.setTimeout(() => {
+        setFailed(false);
+        setLoading(true);
+        setRetryCount((n) => n + 1);
+      }, 1500);
+      return;
+    }
+    setLoading(false);
+    setFailed(true);
+  };
   const ext = isSticker ? 'webp' : message.kind === 'video' ? 'mp4' : 'jpg';
   const downloadName =
     message.media?.fileName || `${isSticker ? 'sticker' : message.kind}_${message.id.slice(0, 8)}.${ext}`;
@@ -1494,48 +1517,86 @@ export function MediaLightbox({
         )}
 
         {failed ? (
-          <div className="flex flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 px-8 py-7 text-center text-white">
-            <ImageOff size={32} className="text-white/60" />
-            <div className="space-y-1">
-              <p className="text-sm font-semibold">Unable to load this {message.kind}</p>
-              <p className="text-xs text-white/65 max-w-xs">
-                The media file may still be downloading from WhatsApp or has expired on the server.
-              </p>
+          safeThumbSrc ? (
+            <div className="relative flex flex-col items-center gap-4">
+              <img
+                src={safeThumbSrc}
+                alt={`${message.kind} preview`}
+                onError={() => setThumbFailed(true)}
+                className={`${
+                  isSticker
+                    ? 'h-[260px] w-[260px] sm:h-[320px] sm:w-[320px] object-contain rounded-3xl sticker-checker p-5'
+                    : 'max-h-[70vh] max-w-[85vw] rounded-xl object-contain opacity-90'
+                }`}
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFailed(false);
+                    setLoading(true);
+                    setAutoRetryDone(0);
+                    setRetryCount((n) => n + 1);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] px-4 py-2 text-xs font-semibold text-white transition-colors"
+                >
+                  <RotateCcw size={13} />
+                  <span>Load full {message.kind}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={downloading}
+                  onClick={() => void handleDownload()}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/12 hover:bg-white/20 px-4 py-2 text-xs font-medium text-white transition-colors"
+                >
+                  {downloading ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                  <span>{downloaded ? 'Saved' : 'Download'}</span>
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setFailed(false);
-                  setLoading(true);
-                  setRetryCount((n) => n + 1);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] px-4 py-2 text-xs font-semibold text-white transition-colors"
-              >
-                <RotateCcw size={13} />
-                <span>Try again</span>
-              </button>
-              <button
-                type="button"
-                disabled={downloading}
-                onClick={() => void handleDownload()}
-                className="inline-flex items-center gap-1.5 rounded-full bg-white/12 hover:bg-white/20 px-4 py-2 text-xs font-medium text-white transition-colors"
-              >
-                {downloading ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-                <span>{downloaded ? 'Saved' : 'Download'}</span>
-              </button>
+          ) : (
+            <div className="flex flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 px-8 py-7 text-center text-white">
+              <ImageOff size={32} className="text-white/60" />
+              <div className="space-y-1">
+                <p className="text-sm font-semibold">Unable to load this {message.kind}</p>
+                <p className="text-xs text-white/65 max-w-xs">
+                  The media file may still be downloading from WhatsApp or has expired on the server.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFailed(false);
+                    setLoading(true);
+                    setAutoRetryDone(0);
+                    setRetryCount((n) => n + 1);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] px-4 py-2 text-xs font-semibold text-white transition-colors"
+                >
+                  <RotateCcw size={13} />
+                  <span>Try again</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={downloading}
+                  onClick={() => void handleDownload()}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/12 hover:bg-white/20 px-4 py-2 text-xs font-medium text-white transition-colors"
+                >
+                  {downloading ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                  <span>{downloaded ? 'Saved' : 'Download'}</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )
         ) : isSticker ? (
           <div className="sticker-checker flex h-[280px] w-[280px] sm:h-[340px] sm:w-[340px] items-center justify-center rounded-3xl border border-white/15 p-6 shadow-2xl">
             <img
+              key={src}
               src={src}
               alt="Sticker preview"
               onLoad={() => setLoading(false)}
-              onError={() => {
-                setLoading(false);
-                setFailed(true);
-              }}
+              onError={handleLoadError}
               className="h-full w-full object-contain drop-shadow-[0_10px_24px_rgba(0,0,0,0.45)]"
             />
           </div>
@@ -1543,15 +1604,13 @@ export function MediaLightbox({
           <video
             key={src}
             src={src}
+            poster={safeThumbSrc ?? undefined}
             controls
             autoPlay
             playsInline
             onLoadedData={() => setLoading(false)}
             onCanPlay={() => setLoading(false)}
-            onError={() => {
-              setLoading(false);
-              setFailed(true);
-            }}
+            onError={handleLoadError}
             className="max-h-[80vh] max-w-[90vw] rounded-xl bg-black shadow-2xl"
           />
         ) : (
@@ -1561,10 +1620,7 @@ export function MediaLightbox({
             alt={message.text || 'Media'}
             onClick={() => setZoomed((z) => !z)}
             onLoad={() => setLoading(false)}
-            onError={() => {
-              setLoading(false);
-              setFailed(true);
-            }}
+            onError={handleLoadError}
             className={`max-h-[80vh] rounded-xl object-contain shadow-2xl transition-transform duration-200 ${
               zoomed ? 'scale-150 cursor-zoom-out' : 'cursor-zoom-in'
             }`}

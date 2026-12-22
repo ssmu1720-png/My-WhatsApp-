@@ -57,6 +57,7 @@ export interface MediaInfo {
   seconds?: number;
   isVoiceNote?: boolean;
   url?: string; // relative /api/media/:id
+  thumbUrl?: string; // relative /api/media/:id?thumb=1
   hasDownloadable: boolean;
 }
 
@@ -145,6 +146,7 @@ export interface StatusItem {
   backgroundColor?: string;
   font?: number;
   mediaUrl?: string;
+  thumbUrl?: string;
   audioUrl?: string;
   mimetype?: string;
   isVoiceNote?: boolean;

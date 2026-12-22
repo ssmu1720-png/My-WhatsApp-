@@ -177,8 +177,29 @@ export function useWhatsApp(
           break;
         case 'chats:upsert':
           setChatsMap((prev) => {
-            const next = { ...prev };
+            if (event.payload.length === 0) return prev;
+            let changed = false;
+            let next = prev;
             for (const ch of event.payload) {
+              const cur = next[ch.jid];
+              if (
+                cur &&
+                cur.name === ch.name &&
+                cur.unreadCount === ch.unreadCount &&
+                cur.lastMessageTimestamp === ch.lastMessageTimestamp &&
+                cur.lastMessagePreview === ch.lastMessagePreview &&
+                cur.pinned === ch.pinned &&
+                cur.archived === ch.archived &&
+                cur.mutedUntil === ch.mutedUntil &&
+                cur.favorite === ch.favorite &&
+                cur.avatarUrl === ch.avatarUrl
+              ) {
+                continue;
+              }
+              if (!changed) {
+                next = { ...prev };
+                changed = true;
+              }
               next[ch.jid] = { ...next[ch.jid], ...ch };
             }
             return next;
@@ -186,12 +207,30 @@ export function useWhatsApp(
           break;
         case 'chats:update':
           setChatsMap((prev) => {
-            const next = { ...prev };
+            if (event.payload.length === 0) return prev;
+            let changed = false;
+            let next = prev;
             for (const u of event.payload) {
               const base = next[u.jid];
               if (base) {
+                let entryDiff = false;
+                for (const k of Object.keys(u) as Array<keyof ChatSummary>) {
+                  if (base[k] !== u[k]) {
+                    entryDiff = true;
+                    break;
+                  }
+                }
+                if (!entryDiff) continue;
+                if (!changed) {
+                  next = { ...prev };
+                  changed = true;
+                }
                 next[u.jid] = { ...base, ...u };
               } else {
+                if (!changed) {
+                  next = { ...prev };
+                  changed = true;
+                }
                 next[u.jid] = {
                   name: u.name || u.phone || u.jid,
                   isGroup: u.jid.endsWith('@g.us'),
@@ -296,12 +335,17 @@ export function useWhatsApp(
         }
         case 'messages:update':
           setMessagesByChat((prev) => {
-            const next = { ...prev };
+            let changed = false;
+            let next = prev;
             for (const updated of event.payload) {
               const list = next[updated.chatJid];
               if (!list) continue;
               const idx = list.findIndex((m) => m.id === updated.id);
               if (idx >= 0) {
+                if (!changed) {
+                  next = { ...prev };
+                  changed = true;
+                }
                 const copy = [...list];
                 copy[idx] = { ...copy[idx], ...updated };
                 next[updated.chatJid] = copy;
@@ -331,7 +375,19 @@ export function useWhatsApp(
           });
           break;
         case 'presence:update':
-          setPresence((prev) => ({ ...prev, [event.payload.jid]: event.payload.info }));
+          setPresence((prev) => {
+            const cur = prev[event.payload.jid];
+            const nxt = event.payload.info;
+            if (
+              cur &&
+              cur.state === nxt.state &&
+              cur.lastSeen === nxt.lastSeen &&
+              cur.participantJid === nxt.participantJid
+            ) {
+              return prev;
+            }
+            return { ...prev, [event.payload.jid]: nxt };
+          });
           break;
         case 'status:upsert':
           setStatuses((prev) => {
@@ -543,10 +599,45 @@ export function useWhatsApp(
             handleEvent({ type: 'messages:upsert', payload: { chatJid: jid, messages: msgs } });
           }
           if (delta.presence && typeof delta.presence === 'object') {
-            setPresence((prev) => ({ ...prev, ...delta.presence }));
+            const entries = Object.entries(delta.presence);
+            if (entries.length > 0) {
+              setPresence((prev) => {
+                let changed = false;
+                let next = prev;
+                for (const [k, v] of entries) {
+                  const cur = next[k];
+                  if (
+                    cur &&
+                    cur.state === v.state &&
+                    cur.lastSeen === v.lastSeen &&
+                    cur.participantJid === v.participantJid
+                  ) {
+                    continue;
+                  }
+                  if (!changed) {
+                    next = { ...prev };
+                    changed = true;
+                  }
+                  next[k] = v;
+                }
+                return next;
+              });
+            }
           }
           if (Array.isArray(delta.statuses)) {
-            setStatuses(delta.statuses);
+            const incoming = delta.statuses;
+            setStatuses((prev) => {
+              if (
+                prev.length === incoming.length &&
+                prev.every((p, i) => {
+                  const n = incoming[i];
+                  return n && p.id === n.id && p.viewed === n.viewed && p.timestamp === n.timestamp;
+                })
+              ) {
+                return prev;
+              }
+              return incoming;
+            });
           }
           if (Array.isArray(delta.calls) && delta.calls.length > 0) {
             handleEvent({ type: 'call:upsert', payload: delta.calls });

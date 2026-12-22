@@ -1155,6 +1155,8 @@ export function StatusViewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authorKey]);
 
+  const [autoRetryDone, setAutoRetryDone] = useState(0);
+
   // Reset progress/media state ONLY when the active status ID changes
   useEffect(() => {
     if (!current) return;
@@ -1163,6 +1165,7 @@ export function StatusViewer({
     setAutoplayBlocked(false);
     setMediaFailed(false);
     setMediaRetry(0);
+    setAutoRetryDone(0);
     setDownloaded(false);
     setMediaLoading(current.kind === 'image' || current.kind === 'video');
     const defaultMs = current.seconds && current.seconds > 0
@@ -1278,11 +1281,25 @@ export function StatusViewer({
   if (!current) return null;
 
   const baseMediaSrc = current.mediaUrl && isSafeUrl(current.mediaUrl) ? current.mediaUrl : null;
+  const safeThumbSrc = current.thumbUrl && isSafeUrl(current.thumbUrl) ? current.thumbUrl : null;
   const mediaSrc = baseMediaSrc
     ? mediaRetry > 0
       ? `${baseMediaSrc}${baseMediaSrc.includes('?') ? '&' : '?'}r=${mediaRetry}`
       : baseMediaSrc
     : null;
+  const handleStatusMediaError = () => {
+    if (autoRetryDone < 1 && baseMediaSrc) {
+      setAutoRetryDone(1);
+      window.setTimeout(() => {
+        setMediaFailed(false);
+        setMediaLoading(true);
+        setMediaRetry((r) => r + 1);
+      }, 1500);
+      return;
+    }
+    setMediaLoading(false);
+    setMediaFailed(true);
+  };
   const downloadableSrc = baseMediaSrc || audioSrc;
   const hasMusicOverlay = Boolean(
     current.kind !== 'audio' && (current.musicTitle || current.audioUrl)
@@ -1576,16 +1593,24 @@ export function StatusViewer({
           )}
 
           {current.kind === 'image' && mediaSrc && !mediaFailed && (
-            <img
-              src={mediaSrc}
-              alt={current.text || 'Status image'}
-              onLoad={() => setMediaLoading(false)}
-              onError={() => {
-                setMediaLoading(false);
-                setMediaFailed(true);
-              }}
-              className="h-full w-full object-contain bg-black"
-            />
+            <>
+              {mediaLoading && safeThumbSrc && (
+                <img
+                  src={safeThumbSrc}
+                  alt=""
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 h-full w-full object-contain blur-md opacity-70"
+                />
+              )}
+              <img
+                key={mediaSrc}
+                src={mediaSrc}
+                alt={current.text || 'Status image'}
+                onLoad={() => setMediaLoading(false)}
+                onError={handleStatusMediaError}
+                className="relative h-full w-full object-contain bg-black/80"
+              />
+            </>
           )}
 
           {current.kind === 'video' && mediaSrc && !mediaFailed && (
@@ -1593,6 +1618,7 @@ export function StatusViewer({
               key={`${current.id}-${mediaRetry}`}
               ref={videoRef}
               src={mediaSrc}
+              poster={safeThumbSrc ?? undefined}
               autoPlay
               playsInline
               muted={muted}
@@ -1602,10 +1628,7 @@ export function StatusViewer({
                 setMediaLoading(false);
                 setAutoplayBlocked(false);
               }}
-              onError={() => {
-                setMediaLoading(false);
-                setMediaFailed(true);
-              }}
+              onError={handleStatusMediaError}
               onEnded={goNext}
               className="h-full w-full object-contain bg-black"
             />

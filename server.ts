@@ -677,9 +677,39 @@ async function bootstrap(): Promise<void> {
     '/api/media/:id',
     handle(async (req, res) => {
       const id = decodeURIComponent(req.params.id);
+      const wantThumb = req.query.thumb === '1';
+
+      if (wantThumb) {
+        const thumb = wa.getMediaThumbnail(id) ?? (await wa.getOrDownloadMedia(id));
+        if (!thumb) {
+          res.status(404).json({ error: 'Thumbnail unavailable.' });
+          return;
+        }
+        try {
+          const st = fs.statSync(thumb.path);
+          res.setHeader('Content-Type', thumb.mime || 'image/jpeg');
+          res.setHeader('Cache-Control', 'private, max-age=86400');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Length', String(st.size));
+          fs.createReadStream(thumb.path).pipe(res);
+          return;
+        } catch {
+          res.status(404).json({ error: 'Thumbnail unavailable.' });
+          return;
+        }
+      }
+
       const found = await wa.getOrDownloadMedia(id);
       if (!found) {
-        res.status(404).json({ error: 'Media unavailable.' });
+        if (wa.hasRawMedia(id) && wa.isReconnecting()) {
+          res.setHeader('Retry-After', '2');
+          res.status(503).json({ error: 'Reconnecting to WhatsApp — retrying media shortly.' });
+          return;
+        }
+        res.status(404).json({
+          error: 'Media unavailable.',
+          hasThumb: Boolean(wa.getMediaThumbnail(id)),
+        });
         return;
       }
 

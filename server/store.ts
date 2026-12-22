@@ -23,7 +23,7 @@ export const MEDIA_DIR = path.resolve(ROOT_DIR, '.wa_media');
 const STATE_FILE = path.resolve(STORE_DIR, 'state.json');
 const RAW_MEDIA_FILE = path.resolve(STORE_DIR, 'raw_media.json');
 const LOCK_FILE = path.resolve(STORE_DIR, 'lock.json');
-const MAX_RAW_MEDIA_PERSIST = 120;
+const MAX_RAW_MEDIA_PERSIST = 400;
 
 const MAX_MESSAGES_PER_CHAT = 150;
 const MAX_STATUSES = 100;
@@ -221,6 +221,7 @@ export class LocalStore {
 
   public recordRawMediaMessage(id: string, raw: unknown): void {
     this.rawMessages.set(id, raw);
+    this.pruneRawMessagesMemory();
     const idx = this.rawMediaOrder.indexOf(id);
     if (idx >= 0) this.rawMediaOrder.splice(idx, 1);
     this.rawMediaOrder.push(id);
@@ -232,6 +233,16 @@ export class LocalStore {
         this.rawMediaSaveTimer = null;
         void this.saveRawMediaMessagesAsync();
       }, 4500);
+    }
+  }
+
+  public pruneRawMessagesMemory(maxSize = 1500): void {
+    if (this.rawMessages.size <= maxSize) return;
+    const pinned = new Set(this.rawMediaOrder);
+    for (const key of this.rawMessages.keys()) {
+      if (this.rawMessages.size <= maxSize) break;
+      if (pinned.has(key)) continue;
+      this.rawMessages.delete(key);
     }
   }
 
@@ -729,7 +740,12 @@ export class LocalStore {
         reactions: msg.reactions.length > 0 ? msg.reactions : prev.reactions,
         starred: msg.starred ?? prev.starred,
         media: msg.media
-          ? { ...prev.media, ...msg.media, url: msg.media.url ?? prev.media?.url }
+          ? {
+              ...prev.media,
+              ...msg.media,
+              url: msg.media.url ?? prev.media?.url,
+              thumbUrl: msg.media.thumbUrl ?? prev.media?.thumbUrl,
+            }
           : prev.media,
         poll: msg.poll ?? prev.poll,
         forwarded: msg.forwarded ?? prev.forwarded,
@@ -954,17 +970,80 @@ export function extFromMime(mimetype?: string): string {
   return map[mime] ?? '.bin';
 }
 
+export function detectMimeFromBuffer(buffer: Buffer, fallback?: string): string {
+  if (buffer.length >= 12) {
+    // WebP: RIFF....WEBP
+    if (
+      buffer[0] === 0x52 &&
+      buffer[1] === 0x49 &&
+      buffer[2] === 0x46 &&
+      buffer[3] === 0x46 &&
+      buffer[8] === 0x57 &&
+      buffer[9] === 0x45 &&
+      buffer[10] === 0x42 &&
+      buffer[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+    // MP4 / MOV / 3GP: ....ftyp
+    if (buffer[4] === 0x66 && buffer[5] === 0x74 && buffer[6] === 0x79 && buffer[7] === 0x70) {
+      const brand = buffer.subarray(8, 12).toString('ascii').toLowerCase();
+      if (brand.startsWith('m4a')) return 'audio/mp4';
+      if (brand.startsWith('qt')) return 'video/quicktime';
+      if (brand.startsWith('3gp')) return 'video/3gpp';
+      return 'video/mp4';
+    }
+  }
+  if (buffer.length >= 4) {
+    // JPEG
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+    // PNG
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+      return 'image/png';
+    }
+    // GIF
+    if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38) {
+      return 'image/gif';
+    }
+    // OGG
+    if (buffer[0] === 0x4f && buffer[1] === 0x67 && buffer[2] === 0x67 && buffer[3] === 0x53) {
+      return 'audio/ogg; codecs=opus';
+    }
+    // WebM / Matroska
+    if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+      return fallback?.startsWith('audio/') ? 'audio/webm' : 'video/webm';
+    }
+    // PDF
+    if (buffer[0] === 0x25 && buffer[1] === 0x50 && buffer[2] === 0x44 && buffer[3] === 0x46) {
+      return 'application/pdf';
+    }
+    // MP3 (ID3 or MPEG sync)
+    if (
+      (buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33) ||
+      (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0)
+    ) {
+      return 'audio/mpeg';
+    }
+  }
+  const cleanFallback = (fallback ?? '').split(';')[0].trim().toLowerCase();
+  if (cleanFallback && cleanFallback !== 'application/octet-stream') {
+    return fallback!;
+  }
+  return 'application/octet-stream';
+}
+
 export function saveMediaBuffer(
   id: string,
   buffer: Buffer,
   mimetype?: string,
   fileName?: string
 ): { fileName: string; url: string } | null {
+  if (!buffer || buffer.length === 0) return null;
   ensureDirs();
-  const ext =
-    fileName && path.extname(fileName)
-      ? path.extname(fileName).replace(/[^a-zA-Z0-9.]/g, '')
-      : extFromMime(mimetype);
+  const detectedMime = detectMimeFromBuffer(buffer, mimetype);
+  const rawExt = fileName && path.extname(fileName) ? path.extname(fileName).replace(/[^a-zA-Z0-9.]/g, '') : '';
+  const mimeExt = extFromMime(detectedMime);
+  const ext = mimeExt !== '.bin' ? mimeExt : rawExt || '.bin';
   const diskName = `${sanitizeId(id)}${ext}`;
   const fullPath = resolveSafeMediaPath(diskName);
   if (!fullPath) return null;
@@ -972,19 +1051,99 @@ export function saveMediaBuffer(
   return { fileName: diskName, url: `/api/media/${encodeURIComponent(diskName)}` };
 }
 
+export function saveMediaThumbnail(
+  id: string,
+  thumb: Uint8Array | Buffer | string | null | undefined,
+  hintMime?: string
+): { fileName: string; url: string } | null {
+  if (!thumb) return null;
+  let buf: Buffer | null = null;
+  if (Buffer.isBuffer(thumb)) buf = thumb;
+  else if (thumb instanceof Uint8Array) buf = Buffer.from(thumb);
+  else if (typeof thumb === 'string' && thumb.length > 0) {
+    try {
+      buf = Buffer.from(thumb.includes(',') ? thumb.split(',')[1] : thumb, 'base64');
+    } catch {
+      return null;
+    }
+  }
+  if (!buf || buf.length < 32 || buf.length > 512 * 1024) return null;
+  ensureDirs();
+  const mime = detectMimeFromBuffer(buf, hintMime || 'image/jpeg');
+  const ext = mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
+  const diskName = `${sanitizeId(id)}__thumb${ext}`;
+  const fullPath = resolveSafeMediaPath(diskName);
+  if (!fullPath) return null;
+  try {
+    fs.writeFileSync(fullPath, buf);
+    return {
+      fileName: diskName,
+      url: `/api/media/${encodeURIComponent(id)}?thumb=1`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function findCachedThumbnailById(id: string): { path: string; mime: string } | null {
+  ensureDirs();
+  const cleanId = sanitizeId(id.replace(/\.[^/.]+$/, ''));
+  try {
+    for (const ext of ['.jpg', '.png', '.webp']) {
+      const fp = resolveSafeMediaPath(`${cleanId}__thumb${ext}`);
+      if (fp && fs.existsSync(fp) && fs.statSync(fp).size > 0) {
+        return { path: fp, mime: mimeFromExt(ext) };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function copyCachedMedia(sourceId: string, targetId: string): { fileName: string; url: string } | null {
+  const existing = findCachedMediaById(sourceId);
+  if (!existing) return null;
+  const ext = path.extname(existing.path) || '.bin';
+  const diskName = `${sanitizeId(targetId)}${ext}`;
+  const dest = resolveSafeMediaPath(diskName);
+  if (!dest) return null;
+  try {
+    fs.copyFileSync(existing.path, dest);
+    const thumb = findCachedThumbnailById(sourceId);
+    if (thumb) {
+      const tExt = path.extname(thumb.path) || '.jpg';
+      const tDest = resolveSafeMediaPath(`${sanitizeId(targetId)}__thumb${tExt}`);
+      if (tDest) fs.copyFileSync(thumb.path, tDest);
+    }
+    return { fileName: diskName, url: `/api/media/${encodeURIComponent(targetId)}` };
+  } catch {
+    return null;
+  }
+}
+
 export function findCachedMediaById(id: string): { path: string; mime: string } | null {
   ensureDirs();
   const cleanId = sanitizeId(id);
+  const baseId = sanitizeId(id.replace(/\.[^/.]+$/, ''));
   try {
     const direct = resolveSafeMediaPath(id);
     if (direct && fs.existsSync(direct) && fs.statSync(direct).isFile()) {
-      return { path: direct, mime: mimeFromExt(path.extname(direct)) };
+      const st = fs.statSync(direct);
+      if (st.size > 0) {
+        return { path: direct, mime: mimeFromExt(path.extname(direct)) };
+      }
     }
     const files = fs.readdirSync(MEDIA_DIR);
-    const matched = files.find((f) => f.startsWith(`${cleanId}.`));
+    const matched = files.find(
+      (f) =>
+        !f.includes('__thumb.') &&
+        (f.startsWith(`${cleanId}.`) || (baseId !== cleanId && f.startsWith(`${baseId}.`)))
+    );
     if (!matched) return null;
     const fp = resolveSafeMediaPath(matched);
     if (!fp || !fs.existsSync(fp)) return null;
+    if (fs.statSync(fp).size === 0) return null;
     return { path: fp, mime: mimeFromExt(path.extname(fp)) };
   } catch {
     return null;

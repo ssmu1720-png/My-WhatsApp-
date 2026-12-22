@@ -352,8 +352,10 @@ export default function App() {
               ? `/api/media/${encodeURIComponent(m.id)}`
               : null;
         if (!url || seen.has(url)) continue;
+        const thumbUrl =
+          m.media?.thumbUrl && isSafeUrl(m.media.thumbUrl) ? m.media.thumbUrl : undefined;
         seen.add(url);
-        list.push({ id: m.id, url });
+        list.push({ id: m.id, url, thumbUrl });
         if (list.length >= 24) return list;
       }
     }
@@ -384,8 +386,26 @@ export default function App() {
     openChatImmediate(jid, targetMsgId);
   };
 
+  const draftTimerRef = useRef<number | null>(null);
   const handleDraftChange = useCallback((chatJid: string, text: string) => {
-    setDrafts(() => (text.trim() ? saveDraft(chatJid, text) : clearDraft(chatJid)));
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    if (!text.trim()) {
+      setDrafts(() => clearDraft(chatJid));
+      return;
+    }
+    draftTimerRef.current = window.setTimeout(() => {
+      draftTimerRef.current = null;
+      setDrafts(() => saveDraft(chatJid, text));
+    }, 350);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    };
   }, []);
 
   const handleUnlockLockedFilter = useCallback(() => {
