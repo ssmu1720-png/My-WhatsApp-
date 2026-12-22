@@ -1,0 +1,6 @@
+{
+  "name": "ChatDesk — WhatsApp Web Client",
+  "description": "A real-time WhatsApp Web messaging app powered directly by Casper-Tech Baileys with in-browser QR and pairing-code linking, live chats, groups, media, polls, and statuses.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
