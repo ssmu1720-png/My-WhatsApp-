@@ -1,3 +1,5 @@
+import type { MessageToneId, RingtoneId } from './sounds.ts';
+
 export type ThemePresetId = 'green' | 'blue' | 'violet' | 'gold';
 
 export interface ThemePreset {
@@ -105,10 +107,35 @@ export const WALLPAPER_PRESETS: WallpaperOption[] = [
   },
 ];
 
+export type FontFamilyId = 'luxury' | 'sans' | 'mono';
+export type FontSizeId = 'compact' | 'normal' | 'large';
+export type BubbleStyleId = 'rounded' | 'classic' | 'sharp';
+export type DensityId = 'comfortable' | 'compact';
+
 export interface AppAppearance {
   preset: ThemePresetId;
   wallpaperId: string;
   customWallpaperUrl: string;
+  fontFamily: FontFamilyId;
+  fontSize: FontSizeId;
+  bubbleStyle: BubbleStyleId;
+  density: DensityId;
+  wallpaperDim: number;
+  enterToSend: boolean;
+  showOnlineBadges: boolean;
+  autoDownloadMedia: boolean;
+  sendTypingIndicators: boolean;
+  desktopNotifications: boolean;
+  messageTone: MessageToneId;
+  groupTone: MessageToneId;
+  ringtone: RingtoneId;
+  soundVolume: number;
+  sendSound: boolean;
+  inAppBanners: boolean;
+  autoLockMinutes: number;
+  lockedChatJids: string[];
+  smartRepliesEnabled: boolean;
+  linkPreviewsEnabled: boolean;
 }
 
 const APPEARANCE_KEY = 'chatdesk_appearance_v1';
@@ -117,6 +144,59 @@ export const DEFAULT_APPEARANCE: AppAppearance = {
   preset: 'green',
   wallpaperId: 'default',
   customWallpaperUrl: '',
+  fontFamily: 'luxury',
+  fontSize: 'normal',
+  bubbleStyle: 'rounded',
+  density: 'comfortable',
+  wallpaperDim: 48,
+  enterToSend: true,
+  showOnlineBadges: true,
+  autoDownloadMedia: true,
+  sendTypingIndicators: true,
+  desktopNotifications: false,
+  messageTone: 'chime',
+  groupTone: 'pop',
+  ringtone: 'marimba',
+  soundVolume: 70,
+  sendSound: true,
+  inAppBanners: true,
+  autoLockMinutes: 0,
+  lockedChatJids: [],
+  smartRepliesEnabled: true,
+  linkPreviewsEnabled: true,
+};
+
+export const FONT_OPTIONS: Array<{ id: FontFamilyId; label: string; sample: string; stack: string }> = [
+  {
+    id: 'luxury',
+    label: 'Playfair Luxury',
+    sample: 'Aa',
+    stack: '"Playfair Display", Georgia, Cambria, serif',
+  },
+  {
+    id: 'sans',
+    label: 'Manrope Sans',
+    sample: 'Aa',
+    stack: '"Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  },
+  {
+    id: 'mono',
+    label: 'IBM Editorial',
+    sample: 'Aa',
+    stack: '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+  },
+];
+
+const FONT_SIZE_PX: Record<FontSizeId, string> = {
+  compact: '13.5px',
+  normal: '15px',
+  large: '16.5px',
+};
+
+const BUBBLE_RADIUS_PX: Record<BubbleStyleId, string> = {
+  rounded: '16px',
+  classic: '10px',
+  sharp: '4px',
 };
 
 export function loadAppearance(): AppAppearance {
@@ -126,6 +206,27 @@ export function loadAppearance(): AppAppearance {
     const parsed = JSON.parse(raw) as Partial<AppAppearance>;
     const preset: ThemePresetId =
       parsed.preset && parsed.preset in THEME_PRESETS ? parsed.preset : 'green';
+    const fontFamily: FontFamilyId =
+      parsed.fontFamily === 'sans' || parsed.fontFamily === 'mono' || parsed.fontFamily === 'luxury'
+        ? parsed.fontFamily
+        : 'luxury';
+    const fontSize: FontSizeId =
+      parsed.fontSize === 'compact' || parsed.fontSize === 'large' || parsed.fontSize === 'normal'
+        ? parsed.fontSize
+        : 'normal';
+    const bubbleStyle: BubbleStyleId =
+      parsed.bubbleStyle === 'classic' || parsed.bubbleStyle === 'sharp' || parsed.bubbleStyle === 'rounded'
+        ? parsed.bubbleStyle
+        : 'rounded';
+    const density: DensityId =
+      parsed.density === 'compact' || parsed.density === 'comfortable'
+        ? parsed.density
+        : 'comfortable';
+    const wallpaperDim =
+      typeof parsed.wallpaperDim === 'number' && Number.isFinite(parsed.wallpaperDim)
+        ? Math.max(10, Math.min(90, parsed.wallpaperDim))
+        : DEFAULT_APPEARANCE.wallpaperDim;
+
     return {
       preset,
       wallpaperId: typeof parsed.wallpaperId === 'string' ? parsed.wallpaperId : 'default',
@@ -135,6 +236,64 @@ export function loadAppearance(): AppAppearance {
           parsed.customWallpaperUrl === '')
           ? parsed.customWallpaperUrl
           : '',
+      fontFamily,
+      fontSize,
+      bubbleStyle,
+      density,
+      wallpaperDim,
+      enterToSend: typeof parsed.enterToSend === 'boolean' ? parsed.enterToSend : true,
+      showOnlineBadges:
+        typeof parsed.showOnlineBadges === 'boolean' ? parsed.showOnlineBadges : true,
+      autoDownloadMedia:
+        typeof parsed.autoDownloadMedia === 'boolean' ? parsed.autoDownloadMedia : true,
+      sendTypingIndicators:
+        typeof parsed.sendTypingIndicators === 'boolean' ? parsed.sendTypingIndicators : true,
+      desktopNotifications:
+        typeof parsed.desktopNotifications === 'boolean' ? parsed.desktopNotifications : false,
+      messageTone:
+        parsed.messageTone === 'pop' ||
+        parsed.messageTone === 'chime' ||
+        parsed.messageTone === 'crystal' ||
+        parsed.messageTone === 'aurora' ||
+        parsed.messageTone === 'note' ||
+        parsed.messageTone === 'none'
+          ? parsed.messageTone
+          : DEFAULT_APPEARANCE.messageTone,
+      groupTone:
+        parsed.groupTone === 'pop' ||
+        parsed.groupTone === 'chime' ||
+        parsed.groupTone === 'crystal' ||
+        parsed.groupTone === 'aurora' ||
+        parsed.groupTone === 'note' ||
+        parsed.groupTone === 'none'
+          ? parsed.groupTone
+          : DEFAULT_APPEARANCE.groupTone,
+      ringtone:
+        parsed.ringtone === 'classic' ||
+        parsed.ringtone === 'marimba' ||
+        parsed.ringtone === 'warm' ||
+        parsed.ringtone === 'digital' ||
+        parsed.ringtone === 'chime'
+          ? parsed.ringtone
+          : DEFAULT_APPEARANCE.ringtone,
+      soundVolume:
+        typeof parsed.soundVolume === 'number' && Number.isFinite(parsed.soundVolume)
+          ? Math.max(0, Math.min(100, parsed.soundVolume))
+          : DEFAULT_APPEARANCE.soundVolume,
+      sendSound: typeof parsed.sendSound === 'boolean' ? parsed.sendSound : true,
+      inAppBanners: typeof parsed.inAppBanners === 'boolean' ? parsed.inAppBanners : true,
+      autoLockMinutes:
+        typeof parsed.autoLockMinutes === 'number' &&
+        [0, 1, 5, 15, 30].includes(parsed.autoLockMinutes)
+          ? parsed.autoLockMinutes
+          : 0,
+      lockedChatJids: Array.isArray(parsed.lockedChatJids)
+        ? parsed.lockedChatJids.filter((j): j is string => typeof j === 'string').slice(0, 200)
+        : [],
+      smartRepliesEnabled:
+        typeof parsed.smartRepliesEnabled === 'boolean' ? parsed.smartRepliesEnabled : true,
+      linkPreviewsEnabled:
+        typeof parsed.linkPreviewsEnabled === 'boolean' ? parsed.linkPreviewsEnabled : true,
     };
   } catch {
     return DEFAULT_APPEARANCE;
@@ -152,6 +311,7 @@ export function saveAppearance(next: AppAppearance): void {
 
 export function applyAppearanceVars(appearance: AppAppearance): void {
   const p = THEME_PRESETS[appearance.preset] || THEME_PRESETS.green;
+  const font = FONT_OPTIONS.find((f) => f.id === appearance.fontFamily) ?? FONT_OPTIONS[0];
   const root = document.documentElement;
   root.style.setProperty('--wa-accent', p.accent);
   root.style.setProperty('--wa-accent-hover', p.accentHover);
@@ -162,4 +322,10 @@ export function applyAppearanceVars(appearance: AppAppearance): void {
   root.style.setProperty('--wa-soft-bg-light', p.softBgLight);
   root.style.setProperty('--wa-soft-bg-dark', p.softBgDark);
   root.style.setProperty('--wa-badge-fg', p.badgeText);
+  root.style.setProperty('--wa-app-font', font.stack);
+  root.style.setProperty('--wa-font-scale', FONT_SIZE_PX[appearance.fontSize] ?? '15px');
+  root.style.setProperty('--wa-bubble-radius', BUBBLE_RADIUS_PX[appearance.bubbleStyle] ?? '16px');
+  const dim = Math.max(0.1, Math.min(0.9, appearance.wallpaperDim / 100));
+  root.style.setProperty('--wa-wallpaper-dim-light', String(Math.min(0.92, dim + 0.08)));
+  root.style.setProperty('--wa-wallpaper-dim-dark', String(dim));
 }

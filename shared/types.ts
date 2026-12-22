@@ -223,6 +223,49 @@ export interface ConnectionSnapshot {
   library: string;
 }
 
+export interface LinkPreviewData {
+  url: string;
+  title: string;
+  description?: string;
+  image?: string;
+  siteName?: string;
+  domain: string;
+}
+
+export interface PinnedMessageEntry {
+  messageId: string;
+  pinnedAt: number;
+  pinnedBy?: string;
+  expiresAt?: number;
+}
+
+export interface ScheduledMessageItem {
+  id: string;
+  chatJid: string;
+  text: string;
+  scheduledFor: number; // unix ms
+  createdAt: number;
+  status: 'pending' | 'sent' | 'failed' | 'cancelled';
+  error?: string;
+}
+
+export interface ReminderItem {
+  id: string;
+  chatJid: string;
+  messageId: string;
+  text: string;
+  remindAt: number; // unix ms
+  done: boolean;
+  createdAt: number;
+}
+
+export interface ChatLabel {
+  id: string;
+  name: string;
+  color: string;
+  createdAt: number;
+}
+
 export interface InitialAppPayload {
   connection: ConnectionSnapshot;
   chats: ChatSummary[];
@@ -232,6 +275,11 @@ export interface InitialAppPayload {
   statuses: StatusItem[];
   calls: CallLogItem[];
   blockedJids: string[];
+  pinnedMessages?: Record<string, PinnedMessageEntry[]>;
+  scheduledMessages?: ScheduledMessageItem[];
+  reminders?: ReminderItem[];
+  chatLabels?: ChatLabel[];
+  chatLabelAssignments?: Record<string, string[]>;
 }
 
 export type ServerEvent =
@@ -248,4 +296,10 @@ export type ServerEvent =
   | { type: 'status:upsert'; payload: StatusItem[] }
   | { type: 'status:delete'; payload: string[] }
   | { type: 'call:upsert'; payload: CallLogItem[] }
-  | { type: 'blocklist:update'; payload: string[] };
+  | { type: 'blocklist:update'; payload: string[] }
+  | { type: 'pin:update'; payload: { chatJid: string; pins: PinnedMessageEntry[] } }
+  | { type: 'scheduled:upsert'; payload: ScheduledMessageItem }
+  | { type: 'scheduled:delete'; payload: string }
+  | { type: 'reminder:upsert'; payload: ReminderItem }
+  | { type: 'reminder:delete'; payload: string }
+  | { type: 'labels:update'; payload: { labels: ChatLabel[]; assignments: Record<string, string[]> } };

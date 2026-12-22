@@ -3,11 +3,17 @@ import {
   Archive,
   ArrowLeft,
   Ban,
+  Bell,
   BellOff,
+  BellRing,
+  CalendarClock,
   Camera,
   Check,
   CheckCheck,
   ChevronDown,
+  Eye,
+  FolderPlus,
+  HardDrive,
   Link2,
   Lock,
   LogOut,
@@ -23,12 +29,18 @@ import {
   PhoneIncoming,
   PhoneMissed,
   Pin,
+  Play,
   Plus,
   Radio,
   RefreshCw,
   Search,
+  Send,
+  ShieldCheck,
+  Sparkles,
   Star,
   Sun,
+  Trash2,
+  Type,
   Users,
   Video,
   Volume2,
@@ -38,22 +50,42 @@ import {
 } from 'lucide-react';
 import type {
   CallLogItem,
+  ChatLabel,
   ChatSummary,
   ConnectionSnapshot,
   PresenceInfo,
   SearchMessageHit,
   StatusItem,
 } from '../../shared/types.ts';
-import { formatChatListTime, formatTime, isSafeUrl } from '../lib/format.ts';
 import {
+  formatChatListTime,
+  formatFileSize,
+  formatLastSeen,
+  formatTime,
+  isSafeUrl,
+} from '../lib/format.ts';
+import {
+  MESSAGE_TONE_OPTIONS,
+  playMessageTone,
+  previewRingtone,
+  RINGTONE_OPTIONS,
+  type MessageToneId,
+  type RingtoneId,
+} from '../lib/sounds.ts';
+import {
+  FONT_OPTIONS,
   THEME_PRESETS,
   type AppAppearance,
+  type BubbleStyleId,
+  type DensityId,
+  type FontFamilyId,
+  type FontSizeId,
   type ThemePresetId,
 } from '../lib/theme.ts';
 import { Avatar } from './Avatar.tsx';
 import type { NavTab } from './NavRail.tsx';
 
-type ChatFilter = 'all' | 'unread' | 'groups' | 'favorites';
+type ChatFilter = string;
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -97,6 +129,19 @@ interface SidebarProps {
   onOpenBroadcast?: () => void;
   onOpenQuickReplies?: () => void;
   onSyncSavedNames?: () => Promise<void>;
+  drafts?: Record<string, string>;
+  labels?: ChatLabel[];
+  labelAssignments?: Record<string, string[]>;
+  lockedChatJids?: string[];
+  appLockEnabled?: boolean;
+  scheduledCount?: number;
+  reminderCount?: number;
+  onOpenLabels?: () => void;
+  onOpenAppLock?: () => void;
+  onLockNow?: () => void;
+  onOpenScheduled?: () => void;
+  onOpenReminders?: () => void;
+  onUnlockLockedFilter?: () => Promise<boolean>;
 }
 
 const PRESET_LIST = Object.values(THEME_PRESETS);
@@ -140,6 +185,19 @@ export function Sidebar({
   onOpenBroadcast,
   onOpenQuickReplies,
   onSyncSavedNames,
+  drafts = {},
+  labels = [],
+  labelAssignments = {},
+  lockedChatJids = [],
+  appLockEnabled = false,
+  scheduledCount = 0,
+  reminderCount = 0,
+  onOpenLabels,
+  onOpenAppLock,
+  onLockNow,
+  onOpenScheduled,
+  onOpenReminders,
+  onUnlockLockedFilter,
 }: SidebarProps) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<ChatFilter>('all');
@@ -149,10 +207,30 @@ export function Sidebar({
   const [msgHits, setMsgHits] = useState<SearchMessageHit[]>([]);
   const [visibleCount, setVisibleCount] = useState(50);
   const [syncingNames, setSyncingNames] = useState(false);
+  const [storageStats, setStorageStats] = useState<{ fileCount: number; totalBytes: number } | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setVisibleCount(50);
   }, [search, filter, showArchived, activeTab]);
+
+  useEffect(() => {
+    if (activeTab !== 'settings') return;
+    let cancelled = false;
+    setCacheNotice(null);
+    fetch('/api/storage/stats')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { fileCount?: number; totalBytes?: number } | null) => {
+        if (!cancelled && d && typeof d.fileCount === 'number' && typeof d.totalBytes === 'number') {
+          setStorageStats({ fileCount: d.fileCount, totalBytes: d.totalBytes });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
 
   useEffect(() => {
     const q = search.trim();
@@ -186,13 +264,24 @@ export function Sidebar({
 
   const channels = useMemo(() => chats.filter((c) => c.isNewsletter), [chats]);
 
+  const lockedSet = useMemo(() => new Set(lockedChatJids), [lockedChatJids]);
+
   const filteredChats = useMemo(() => {
     const q = search.trim().toLowerCase();
     return regularChats.filter((c) => {
-      if (showArchived ? !c.archived : c.archived) return false;
-      if (filter === 'unread' && c.unreadCount <= 0) return false;
-      if (filter === 'groups' && !c.isGroup) return false;
-      if (filter === 'favorites' && !c.favorite) return false;
+      if (filter === 'locked') {
+        if (!lockedSet.has(c.jid)) return false;
+      } else {
+        if (lockedSet.has(c.jid)) return false;
+        if (showArchived ? !c.archived : c.archived) return false;
+        if (filter === 'unread' && c.unreadCount <= 0) return false;
+        if (filter === 'groups' && !c.isGroup) return false;
+        if (filter === 'favorites' && !c.favorite) return false;
+        if (filter.startsWith('label:')) {
+          const targetId = filter.slice(6);
+          if (!(labelAssignments[c.jid] ?? []).includes(targetId)) return false;
+        }
+      }
       if (!q) return true;
       return (
         c.name.toLowerCase().includes(q) ||
@@ -200,7 +289,7 @@ export function Sidebar({
         c.lastMessagePreview.toLowerCase().includes(q)
       );
     });
-  }, [regularChats, search, filter, showArchived]);
+  }, [regularChats, search, filter, showArchived, lockedSet, labelAssignments]);
 
   const visibleChats = useMemo(
     () => filteredChats.slice(0, visibleCount),
@@ -324,31 +413,72 @@ export function Sidebar({
 
           {/* Horizontal grouped status card strip */}
           <div className="flex gap-2.5 overflow-x-auto no-scrollbar px-4 pb-3">
-            <button
-              type="button"
-              onClick={() => (myStatuses[0] ? onViewStatus(myStatuses[0]) : onOpenPostStatus('media'))}
-              className="relative flex h-[160px] w-[100px] shrink-0 flex-col justify-between overflow-hidden rounded-2xl border border-[#e9edef] dark:border-[#243038] bg-[#f4f6f8] dark:bg-[#161e24] p-2.5 text-left transition-transform hover:scale-[1.02]"
-            >
-              <div className="relative w-fit">
-                <Avatar
-                  jid={connection.me?.jid || 'me'}
-                  name={connection.me?.name || 'My status'}
-                  url={connection.me?.avatarUrl}
-                  size="sm"
-                />
-                <span className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--wa-accent)] text-white ring-2 ring-[#f4f6f8] dark:ring-[#161e24]">
-                  <Plus size={12} strokeWidth={2.7} />
-                </span>
-              </div>
-              {myStatuses.length > 0 && (
-                <span className="absolute top-2 right-2 rounded-full bg-black/55 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
-                  {myStatuses.length}
-                </span>
-              )}
-              <p className="text-[12px] font-semibold leading-tight text-[#111b21] dark:text-white">
-                {myStatuses.length > 0 ? 'My status' : 'Add status'}
-              </p>
-            </button>
+            {(() => {
+              const latestMine = myStatuses[0];
+              const mineIsImage =
+                latestMine?.kind === 'image' &&
+                Boolean(latestMine.mediaUrl && isSafeUrl(latestMine.mediaUrl));
+              return (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => (latestMine ? onViewStatus(latestMine) : onOpenPostStatus('media'))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      if (latestMine) onViewStatus(latestMine);
+                      else onOpenPostStatus('media');
+                    }
+                  }}
+                  className={`relative flex h-[160px] w-[100px] shrink-0 cursor-pointer flex-col justify-between overflow-hidden rounded-2xl p-2.5 text-left transition-transform hover:scale-[1.02] ${
+                    latestMine
+                      ? 'text-white'
+                      : 'border border-[#e9edef] dark:border-[#243038] bg-[#f4f6f8] dark:bg-[#161e24] text-[#111b21] dark:text-white'
+                  }`}
+                  style={
+                    latestMine
+                      ? {
+                          backgroundColor: latestMine.backgroundColor || '#005c4b',
+                          backgroundImage: mineIsImage
+                            ? `linear-gradient(to bottom, rgba(0,0,0,0.35), rgba(0,0,0,0.72)), url("${latestMine.mediaUrl}")`
+                            : 'linear-gradient(to bottom, rgba(0,0,0,0.12), rgba(0,0,0,0.62))',
+                          backgroundSize: 'cover',
+                          backgroundPosition: 'center',
+                        }
+                      : undefined
+                  }
+                >
+                  <div className="relative w-fit">
+                    <Avatar
+                      jid={connection.me?.jid || 'me'}
+                      name={connection.me?.name || 'My status'}
+                      url={connection.me?.avatarUrl}
+                      size="sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenPostStatus('media');
+                      }}
+                      title="Add new status"
+                      aria-label="Add new status"
+                      className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] text-white ring-2 ring-[#f4f6f8] dark:ring-[#161e24] transition-transform hover:scale-110"
+                    >
+                      <Plus size={12} strokeWidth={2.7} />
+                    </button>
+                  </div>
+                  {myStatuses.length > 0 && (
+                    <span className="absolute top-2 right-2 rounded-full bg-black/55 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                      {myStatuses.length}
+                    </span>
+                  )}
+                  <p className="text-[12px] font-semibold leading-tight drop-shadow-xs">
+                    {myStatuses.length > 0 ? 'My status' : 'Add status'}
+                  </p>
+                </div>
+              );
+            })()}
 
             {groupedOtherStatuses.map((group) => {
               const st = group.latest;
@@ -704,15 +834,71 @@ export function Sidebar({
   }
 
   if (activeTab === 'settings') {
+    const renderSwitch = (checked: boolean) => (
+      <span
+        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+          checked ? 'bg-[var(--wa-accent)]' : 'bg-[#cbd5db] dark:bg-[#2a3942]'
+        }`}
+      >
+        <span
+          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+            checked ? 'translate-x-[18px]' : 'translate-x-[3px]'
+          }`}
+        />
+      </span>
+    );
+
+    const handleToggleDesktopNotifications = () => {
+      if (appearance.desktopNotifications) {
+        onUpdateAppearance({ desktopNotifications: false });
+        return;
+      }
+      if (typeof window !== 'undefined' && 'Notification' in window) {
+        if (Notification.permission === 'granted') {
+          onUpdateAppearance({ desktopNotifications: true });
+        } else if (Notification.permission !== 'denied') {
+          void Notification.requestPermission().then((perm) => {
+            if (perm === 'granted') {
+              onUpdateAppearance({ desktopNotifications: true });
+            }
+          });
+        } else {
+          onUpdateAppearance({ desktopNotifications: false });
+        }
+      }
+    };
+
+    const handleClearCache = async () => {
+      setClearingCache(true);
+      setCacheNotice(null);
+      try {
+        const res = await fetch('/api/media/clear-cache', { method: 'POST' });
+        if (res.ok) {
+          const data = (await res.json()) as { deletedFiles?: number; freedBytes?: number };
+          setStorageStats({ fileCount: 0, totalBytes: 0 });
+          const freed = data.freedBytes ? formatFileSize(data.freedBytes) : '0 B';
+          setCacheNotice(`Cleared ${data.deletedFiles ?? 0} files (${freed})`);
+        }
+      } catch {
+        setCacheNotice('Could not clear cache');
+      } finally {
+        setClearingCache(false);
+      }
+    };
+
     return (
       <section className="flex h-full w-full flex-col bg-white dark:bg-[#0b1014] border-r border-[#e9edef] dark:border-[#1f2a30]">
-        <header className="flex h-[60px] shrink-0 items-center px-4 border-b border-[#e9edef] dark:border-[#1f2a30]">
-          <h1 className="text-[22px] font-bold tracking-[-0.02em] text-[#111b21] dark:text-white">
+        <header className="flex h-[60px] shrink-0 items-center justify-between px-4 border-b border-[#e9edef] dark:border-[#1f2a30]">
+          <h1 className="font-luxury text-[22px] font-bold tracking-[-0.02em] text-[#111b21] dark:text-white">
             Settings
           </h1>
+          <span className="text-[11px] font-mono tabular-nums text-[#667781] dark:text-[#8696a0]">
+            {connection.status === 'open' ? 'Connected' : 'Offline'}
+          </span>
         </header>
 
         <div className="flex-1 overflow-y-auto wa-scroll pb-20 md:pb-6">
+          {/* Profile card */}
           <button
             type="button"
             onClick={onOpenProfile}
@@ -723,6 +909,7 @@ export function Sidebar({
               name={connection.me?.name || 'You'}
               url={connection.me?.avatarUrl}
               size="lg"
+              isOnline={connection.status === 'open'}
             />
             <div className="min-w-0 flex-1">
               <p className="truncate text-base font-semibold text-[#111b21] dark:text-white">
@@ -735,56 +922,673 @@ export function Sidebar({
                 {connection.me?.about || 'Hey there! I am using WhatsApp.'}
               </p>
             </div>
+            <Pencil size={15} className="shrink-0 text-[#8696a0]" />
           </button>
 
-          {/* Chat Theme Color & Wallpaper Selector */}
-          <div className="border-b border-[#e9edef] dark:border-[#1f2a30] px-4 py-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <Palette size={17} className="text-[var(--wa-accent)]" />
-                <span className="text-sm font-semibold text-[#111b21] dark:text-white">
-                  Chat theme & colors
+          {/* Typography & Appearance */}
+          <div className="px-4 pt-4 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#667781] dark:text-[#8696a0]">
+            Appearance & Luxury Typography
+          </div>
+          <div className="border-b border-[#e9edef] dark:border-[#1f2a30] px-4 pb-4 space-y-4">
+            {/* Font selector */}
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#3b4a54] dark:text-[#d1d7db]">
+                <Type size={14} className="text-[var(--wa-accent)]" />
+                <span>App font</span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {FONT_OPTIONS.map((font) => {
+                  const active = appearance.fontFamily === font.id;
+                  return (
+                    <button
+                      key={font.id}
+                      type="button"
+                      onClick={() => onUpdateAppearance({ fontFamily: font.id as FontFamilyId })}
+                      className={`flex flex-col items-center gap-0.5 rounded-xl border px-2 py-2.5 transition-colors ${
+                        active
+                          ? 'border-[var(--wa-accent)] bg-[var(--wa-soft-bg-light)] dark:bg-[var(--wa-soft-bg-dark)]'
+                          : 'border-[#e9edef] dark:border-[#1f2a30] hover:bg-[#f5f6f6] dark:hover:bg-[#141c21]'
+                      }`}
+                    >
+                      <span
+                        className="text-lg font-semibold leading-none text-[#111b21] dark:text-white"
+                        style={{ fontFamily: font.stack }}
+                      >
+                        {font.sample}
+                      </span>
+                      <span className="mt-1 text-[10.5px] font-medium text-[#54656f] dark:text-[#aebac1] truncate w-full text-center">
+                        {font.label.split(' ')[0]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Text size & Density */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <span className="text-[11.5px] font-medium text-[#54656f] dark:text-[#aebac1]">
+                  Text size
                 </span>
+                <div className="grid grid-cols-3 rounded-xl bg-[#f0f2f5] dark:bg-[#161f25] p-0.5">
+                  {(['compact', 'normal', 'large'] as FontSizeId[]).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => onUpdateAppearance({ fontSize: sz })}
+                      className={`rounded-lg py-1 text-[10.5px] font-semibold capitalize transition-colors ${
+                        appearance.fontSize === sz
+                          ? 'bg-white dark:bg-[#233138] text-[#111b21] dark:text-white shadow-xs'
+                          : 'text-[#667781] dark:text-[#8696a0]'
+                      }`}
+                    >
+                      {sz === 'compact' ? 'S' : sz === 'normal' ? 'M' : 'L'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-[11.5px] font-medium text-[#54656f] dark:text-[#aebac1]">
+                  Bubble style
+                </span>
+                <div className="grid grid-cols-3 rounded-xl bg-[#f0f2f5] dark:bg-[#161f25] p-0.5">
+                  {(['rounded', 'classic', 'sharp'] as BubbleStyleId[]).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => onUpdateAppearance({ bubbleStyle: st })}
+                      className={`rounded-lg py-1 text-[10.5px] font-semibold capitalize transition-colors ${
+                        appearance.bubbleStyle === st
+                          ? 'bg-white dark:bg-[#233138] text-[#111b21] dark:text-white shadow-xs'
+                          : 'text-[#667781] dark:text-[#8696a0]'
+                      }`}
+                    >
+                      {st === 'rounded' ? 'Soft' : st === 'classic' ? 'Std' : 'Crisp'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* List Density */}
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-[#111b21] dark:text-white">Chat list density</p>
+                <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                  {appearance.density === 'compact' ? 'More chats visible' : 'Spacious layout'}
+                </p>
+              </div>
+              <div className="flex rounded-xl bg-[#f0f2f5] dark:bg-[#161f25] p-0.5">
+                {(['comfortable', 'compact'] as DensityId[]).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => onUpdateAppearance({ density: d })}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold capitalize transition-colors ${
+                      appearance.density === d
+                        ? 'bg-white dark:bg-[#233138] text-[#111b21] dark:text-white shadow-xs'
+                        : 'text-[#667781] dark:text-[#8696a0]'
+                    }`}
+                  >
+                    {d === 'comfortable' ? 'Relaxed' : 'Compact'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Accent Color */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#3b4a54] dark:text-[#d1d7db]">
+                  <Palette size={14} className="text-[var(--wa-accent)]" />
+                  <span>Accent color</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenWallpaperPicker}
+                  className="text-xs font-semibold text-[var(--wa-accent)] hover:underline"
+                >
+                  Wallpaper
+                </button>
+              </div>
+              <div className="grid grid-cols-4 gap-2">
+                {PRESET_LIST.map((preset) => {
+                  const active = appearance.preset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => onUpdateAppearance({ preset: preset.id as ThemePresetId })}
+                      className={`flex flex-col items-center gap-1.5 rounded-xl border p-2 transition-colors ${
+                        active
+                          ? 'border-[var(--wa-accent)] bg-[#f5f7f9] dark:bg-[#161f25]'
+                          : 'border-[#e9edef] dark:border-[#1f2a30] hover:bg-[#f5f6f6] dark:hover:bg-[#141c21]'
+                      }`}
+                    >
+                      <span
+                        className="flex h-6 w-6 items-center justify-center rounded-full text-white shadow-xs"
+                        style={{ backgroundColor: preset.outBubbleDark }}
+                      >
+                        {active && <Check size={13} strokeWidth={3} />}
+                      </span>
+                      <span className="text-[10px] font-medium text-[#54656f] dark:text-[#aebac1] truncate w-full text-center">
+                        {preset.label.split(' ')[1] || preset.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Wallpaper dimming slider */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-[#54656f] dark:text-[#aebac1]">
+                  Wallpaper dimming
+                </span>
+                <span className="font-mono tabular-nums text-[#667781] dark:text-[#8696a0]">
+                  {appearance.wallpaperDim}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={90}
+                step={2}
+                value={appearance.wallpaperDim}
+                onChange={(e) => onUpdateAppearance({ wallpaperDim: Number(e.target.value) })}
+                className="w-full accent-[var(--wa-accent)] cursor-pointer"
+                aria-label="Wallpaper dimming"
+              />
+            </div>
+
+            {/* Light / Dark switch */}
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="flex w-full items-center justify-between rounded-xl border border-[#e9edef] dark:border-[#1f2a30] px-3 py-2.5 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-2.5">
+                {darkMode ? (
+                  <Sun size={16} className="text-amber-400" />
+                ) : (
+                  <Moon size={16} className="text-[#54656f]" />
+                )}
+                <span className="text-sm font-medium text-[#111b21] dark:text-white">
+                  {darkMode ? 'Dark mode' : 'Light mode'}
+                </span>
+              </div>
+              {renderSwitch(darkMode)}
+            </button>
+          </div>
+
+          {/* Chats & Presence Preferences */}
+          <div className="px-4 pt-3.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#667781] dark:text-[#8696a0]">
+            Chats & Presence
+          </div>
+          <div className="divide-y divide-[#f0f2f5] dark:divide-[#1f2a30] border-b border-[#e9edef] dark:border-[#1f2a30]">
+            <button
+              type="button"
+              onClick={() => onUpdateAppearance({ showOnlineBadges: !appearance.showOnlineBadges })}
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <Eye size={17} className="text-[var(--wa-accent)] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    Online & last seen badges
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    Show green presence dots in chats & list
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.showOnlineBadges)}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onUpdateAppearance({ enterToSend: !appearance.enterToSend })}
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <Send size={16} className="text-[#54656f] dark:text-[#aebac1] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    Enter key sends message
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    {appearance.enterToSend ? 'Shift+Enter for new line' : 'Ctrl/Cmd+Enter to send'}
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.enterToSend)}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateAppearance({ sendTypingIndicators: !appearance.sendTypingIndicators })
+              }
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <MessageSquarePlus size={17} className="text-[#54656f] dark:text-[#aebac1] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    Typing indicators
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    Share when you are typing in a chat
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.sendTypingIndicators)}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateAppearance({ autoDownloadMedia: !appearance.autoDownloadMedia })
+              }
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <HardDrive size={17} className="text-[#54656f] dark:text-[#aebac1] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    Auto-cache recent media
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    Faster photo, video & sticker previews
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.autoDownloadMedia)}
+            </button>
+          </div>
+
+          {/* Notifications & Storage */}
+          <div className="px-4 pt-3.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#667781] dark:text-[#8696a0]">
+            Notifications & Storage
+          </div>
+          <div className="divide-y divide-[#f0f2f5] dark:divide-[#1f2a30] border-b border-[#e9edef] dark:border-[#1f2a30]">
+            <button
+              type="button"
+              onClick={onToggleSound}
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                {soundEnabled ? (
+                  <Volume2 size={17} className="text-[var(--wa-accent)] shrink-0" />
+                ) : (
+                  <VolumeX size={17} className="text-[#54656f] dark:text-[#aebac1] shrink-0" />
+                )}
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    Message sounds
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    {soundEnabled ? 'Chime on incoming messages' : 'Muted'}
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(soundEnabled)}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleDesktopNotifications}
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <Bell size={17} className="text-[#54656f] dark:text-[#aebac1] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    Desktop alerts
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    Browser notifications when tab is hidden
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.desktopNotifications)}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onUpdateAppearance({ inAppBanners: !appearance.inAppBanners })}
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <BellRing size={17} className="text-[var(--wa-accent)] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    In-app message banners
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    Mute-aware floating previews
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.inAppBanners)}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onUpdateAppearance({ sendSound: !appearance.sendSound })}
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <Send size={16} className="text-[#54656f] dark:text-[#aebac1] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    Sent message click
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    Subtle sound when messages send
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.sendSound)}
+            </button>
+
+            {/* Tone, Group Tone, Ringtone & Volume */}
+            <div className="space-y-3 px-4 py-3.5">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#54656f] dark:text-[#aebac1]">
+                    Sound volume
+                  </span>
+                  <span className="font-mono tabular-nums text-[#667781] dark:text-[#8696a0]">
+                    {appearance.soundVolume}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={appearance.soundVolume}
+                  onChange={(e) => onUpdateAppearance({ soundVolume: Number(e.target.value) })}
+                  className="w-full accent-[var(--wa-accent)] cursor-pointer"
+                  aria-label="Sound volume"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11.5px] font-medium text-[#54656f] dark:text-[#aebac1]">
+                  Message tone
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={appearance.messageTone}
+                    onChange={(e) => {
+                      const val = e.target.value as MessageToneId;
+                      onUpdateAppearance({ messageTone: val });
+                      playMessageTone(val, appearance.soundVolume, true);
+                    }}
+                    className="flex-1 rounded-xl border border-[#e9edef] dark:border-[#2a3942] bg-[#f7f8fa] dark:bg-[#161f25] px-2.5 py-1.5 text-xs text-[#111b21] dark:text-white outline-none"
+                  >
+                    {MESSAGE_TONE_OPTIONS.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => playMessageTone(appearance.messageTone, appearance.soundVolume, true)}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[#e9edef] dark:border-[#2a3942] text-[var(--wa-accent)] hover:bg-[#f0f2f5] dark:hover:bg-[#1f2930]"
+                    title="Preview message tone"
+                  >
+                    <Play size={13} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11.5px] font-medium text-[#54656f] dark:text-[#aebac1]">
+                  Group tone
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={appearance.groupTone}
+                    onChange={(e) => {
+                      const val = e.target.value as MessageToneId;
+                      onUpdateAppearance({ groupTone: val });
+                      playMessageTone(val, appearance.soundVolume, true);
+                    }}
+                    className="flex-1 rounded-xl border border-[#e9edef] dark:border-[#2a3942] bg-[#f7f8fa] dark:bg-[#161f25] px-2.5 py-1.5 text-xs text-[#111b21] dark:text-white outline-none"
+                  >
+                    {MESSAGE_TONE_OPTIONS.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => playMessageTone(appearance.groupTone, appearance.soundVolume, true)}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[#e9edef] dark:border-[#2a3942] text-[var(--wa-accent)] hover:bg-[#f0f2f5] dark:hover:bg-[#1f2930]"
+                    title="Preview group tone"
+                  >
+                    <Play size={13} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11.5px] font-medium text-[#54656f] dark:text-[#aebac1]">
+                  Call ringtone
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={appearance.ringtone}
+                    onChange={(e) => {
+                      const val = e.target.value as RingtoneId;
+                      onUpdateAppearance({ ringtone: val });
+                      previewRingtone(val, appearance.soundVolume);
+                    }}
+                    className="flex-1 rounded-xl border border-[#e9edef] dark:border-[#2a3942] bg-[#f7f8fa] dark:bg-[#161f25] px-2.5 py-1.5 text-xs text-[#111b21] dark:text-white outline-none"
+                  >
+                    {RINGTONE_OPTIONS.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => previewRingtone(appearance.ringtone, appearance.soundVolume)}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[#e9edef] dark:border-[#2a3942] text-[var(--wa-accent)] hover:bg-[#f0f2f5] dark:hover:bg-[#1f2930]"
+                    title="Preview ringtone"
+                  >
+                    <Play size={13} />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateAppearance({ smartRepliesEnabled: !appearance.smartRepliesEnabled })
+              }
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <Sparkles size={17} className="text-[var(--wa-accent)] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    AI smart replies
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    One-tap reply suggestions above composer
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.smartRepliesEnabled)}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateAppearance({ linkPreviewsEnabled: !appearance.linkPreviewsEnabled })
+              }
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+            >
+              <div className="flex items-center gap-3 pr-2">
+                <Link2 size={17} className="text-[#54656f] dark:text-[#aebac1] shrink-0" />
+                <div>
+                  <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                    Rich link previews
+                  </p>
+                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                    Show title cards for shared links
+                  </p>
+                </div>
+              </div>
+              {renderSwitch(appearance.linkPreviewsEnabled)}
+            </button>
+
+            <div className="flex items-center justify-between px-4 py-3 gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                  Media cache
+                </p>
+                <p className="text-xs text-[#667781] dark:text-[#8696a0] tabular-nums">
+                  {cacheNotice
+                    ? cacheNotice
+                    : storageStats
+                      ? `${storageStats.fileCount} files · ${formatFileSize(storageStats.totalBytes) || '0 B'}`
+                      : 'Calculating…'}
+                </p>
               </div>
               <button
                 type="button"
-                onClick={onOpenWallpaperPicker}
-                className="text-xs font-semibold text-[var(--wa-accent)] hover:underline"
+                disabled={clearingCache}
+                onClick={() => void handleClearCache()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#e9edef] dark:border-[#2a3942] px-2.5 py-1.5 text-xs font-medium text-[#54656f] dark:text-[#aebac1] hover:border-red-400 hover:text-red-500 transition-colors disabled:opacity-50"
               >
-                Wallpaper
+                <Trash2 size={13} />
+                <span>{clearingCache ? 'Clearing…' : 'Clear'}</span>
               </button>
-            </div>
-
-            <div className="grid grid-cols-4 gap-2">
-              {PRESET_LIST.map((preset) => {
-                const active = appearance.preset === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => onUpdateAppearance({ preset: preset.id as ThemePresetId })}
-                    className={`flex flex-col items-center gap-1.5 rounded-xl border p-2 transition-colors ${
-                      active
-                        ? 'border-[var(--wa-accent)] bg-[#f5f7f9] dark:bg-[#161f25]'
-                        : 'border-[#e9edef] dark:border-[#1f2a30] hover:bg-[#f5f6f6] dark:hover:bg-[#141c21]'
-                    }`}
-                  >
-                    <span
-                      className="flex h-7 w-7 items-center justify-center rounded-full text-white shadow-xs"
-                      style={{ backgroundColor: preset.outBubbleDark }}
-                    >
-                      {active && <Check size={14} strokeWidth={3} />}
-                    </span>
-                    <span className="text-[10.5px] font-medium text-[#54656f] dark:text-[#aebac1] truncate w-full text-center">
-                      {preset.label.split(' ')[1] || preset.label}
-                    </span>
-                  </button>
-                );
-              })}
             </div>
           </div>
 
-          <div className="px-4 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#667781] dark:text-[#8696a0]">
+          {/* App Lock & Productivity */}
+          <div className="px-4 pt-3.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#667781] dark:text-[#8696a0]">
+            App Lock & Productivity
+          </div>
+          <div className="divide-y divide-[#f0f2f5] dark:divide-[#1f2a30] border-b border-[#e9edef] dark:border-[#1f2a30]">
+            {onOpenAppLock && (
+              <div className="flex items-center justify-between px-4 py-3 gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenAppLock}
+                  className="flex flex-1 items-center gap-3 text-left"
+                >
+                  <ShieldCheck size={17} className="text-[var(--wa-accent)] shrink-0" />
+                  <div>
+                    <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                      App & Chat Lock
+                    </p>
+                    <p className="text-xs text-[#667781] dark:text-[#8696a0]">
+                      {appLockEnabled
+                        ? `Passcode active · ${lockedChatJids.length} locked chat${lockedChatJids.length === 1 ? '' : 's'}`
+                        : 'Protect the app & private chats with a PIN'}
+                    </p>
+                  </div>
+                </button>
+                {appLockEnabled && onLockNow ? (
+                  <button
+                    type="button"
+                    onClick={onLockNow}
+                    className="rounded-lg bg-[var(--wa-accent)]/12 px-2.5 py-1.5 text-xs font-semibold text-[var(--wa-accent)] hover:bg-[var(--wa-accent)]/20"
+                  >
+                    Lock now
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onOpenAppLock}
+                    className="text-xs font-medium text-[var(--wa-accent)]"
+                  >
+                    {appLockEnabled ? 'Manage' : 'Set PIN'}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {onOpenScheduled && (
+              <button
+                type="button"
+                onClick={onOpenScheduled}
+                className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  <CalendarClock size={17} className="text-[#54656f] dark:text-[#aebac1]" />
+                  <div>
+                    <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                      Scheduled messages
+                    </p>
+                    <p className="text-xs text-[#667781] dark:text-[#8696a0] tabular-nums">
+                      {scheduledCount} queued
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-medium text-[var(--wa-accent)]">Open</span>
+              </button>
+            )}
+
+            {onOpenReminders && (
+              <button
+                type="button"
+                onClick={onOpenReminders}
+                className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  <Bell size={17} className="text-[#54656f] dark:text-[#aebac1]" />
+                  <div>
+                    <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                      Message reminders
+                    </p>
+                    <p className="text-xs text-[#667781] dark:text-[#8696a0] tabular-nums">
+                      {reminderCount} active
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-medium text-[var(--wa-accent)]">View</span>
+              </button>
+            )}
+
+            {onOpenLabels && (
+              <button
+                type="button"
+                onClick={onOpenLabels}
+                className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  <FolderPlus size={17} className="text-[#54656f] dark:text-[#aebac1]" />
+                  <div>
+                    <p className="text-sm font-medium text-[#111b21] dark:text-white">
+                      Custom chat lists
+                    </p>
+                    <p className="text-xs text-[#667781] dark:text-[#8696a0] tabular-nums">
+                      {labels.length} folder{labels.length === 1 ? '' : 's'}
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-medium text-[var(--wa-accent)]">Manage</span>
+              </button>
+            )}
+          </div>
+
+          {/* Tools & Contacts */}
+          <div className="px-4 pt-3.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#667781] dark:text-[#8696a0]">
             Tools & Contacts
           </div>
           <div className="divide-y divide-[#f0f2f5] dark:divide-[#1f2a30] border-b border-[#e9edef] dark:border-[#1f2a30]">
@@ -800,7 +1604,7 @@ export function Sidebar({
               >
                 <div className="flex items-center gap-3">
                   <RefreshCw
-                    size={18}
+                    size={17}
                     className={`text-[var(--wa-accent)] ${syncingNames ? 'animate-spin' : ''}`}
                   />
                   <div>
@@ -825,7 +1629,7 @@ export function Sidebar({
                 className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
               >
                 <div className="flex items-center gap-3">
-                  <Megaphone size={18} className="text-[#54656f] dark:text-[#aebac1]" />
+                  <Megaphone size={17} className="text-[#54656f] dark:text-[#aebac1]" />
                   <div>
                     <p className="text-sm font-medium text-[#111b21] dark:text-white">
                       New broadcast
@@ -846,7 +1650,7 @@ export function Sidebar({
                 className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
               >
                 <div className="flex items-center gap-3">
-                  <Zap size={18} className="text-[#54656f] dark:text-[#aebac1]" />
+                  <Zap size={17} className="text-[#54656f] dark:text-[#aebac1]" />
                   <div>
                     <p className="text-sm font-medium text-[#111b21] dark:text-white">
                       Quick replies
@@ -861,17 +1665,18 @@ export function Sidebar({
             )}
           </div>
 
-          <div className="px-4 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#667781] dark:text-[#8696a0]">
+          {/* Account & Privacy */}
+          <div className="px-4 pt-3.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-[#667781] dark:text-[#8696a0]">
             Account & Privacy
           </div>
           <div className="divide-y divide-[#f0f2f5] dark:divide-[#1f2a30]">
             <button
               type="button"
               onClick={onOpenPrivacy}
-              className="flex w-full items-center justify-between px-4 py-3.5 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
             >
               <div className="flex items-center gap-3">
-                <Lock size={18} className="text-[#54656f] dark:text-[#aebac1]" />
+                <Lock size={17} className="text-[#54656f] dark:text-[#aebac1]" />
                 <div>
                   <p className="text-sm font-medium text-[#111b21] dark:text-white">Privacy</p>
                   <p className="text-xs text-[#667781] dark:text-[#8696a0]">
@@ -885,10 +1690,10 @@ export function Sidebar({
             <button
               type="button"
               onClick={onOpenBlocked}
-              className="flex w-full items-center justify-between px-4 py-3.5 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
             >
               <div className="flex items-center gap-3">
-                <Ban size={18} className="text-[#54656f] dark:text-[#aebac1]" />
+                <Ban size={17} className="text-[#54656f] dark:text-[#aebac1]" />
                 <div>
                   <p className="text-sm font-medium text-[#111b21] dark:text-white">
                     Blocked contacts
@@ -903,60 +1708,19 @@ export function Sidebar({
 
             <button
               type="button"
-              onClick={onToggleSound}
-              className="flex w-full items-center justify-between px-4 py-3.5 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
+              onClick={onOpenLinking}
+              className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
             >
               <div className="flex items-center gap-3">
-                {soundEnabled ? (
-                  <Volume2 size={18} className="text-[#54656f] dark:text-[#aebac1]" />
-                ) : (
-                  <VolumeX size={18} className="text-[#54656f] dark:text-[#aebac1]" />
-                )}
+                <Link2 size={17} className="text-[#54656f] dark:text-[#aebac1]" />
                 <div>
                   <p className="text-sm font-medium text-[#111b21] dark:text-white">
-                    Message sound & alerts
+                    Linked device
                   </p>
                   <p className="text-xs text-[#667781] dark:text-[#8696a0]">
-                    {soundEnabled ? 'Chime on incoming messages' : 'Muted'}
+                    {connection.status === 'open' ? 'Connected directly to WhatsApp' : 'Not connected'}
                   </p>
                 </div>
-              </div>
-              <span className="text-xs font-medium text-[var(--wa-accent)]">
-                {soundEnabled ? 'On' : 'Off'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleTheme}
-              className="flex w-full items-center justify-between px-4 py-3.5 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
-            >
-              <div className="flex items-center gap-3">
-                {darkMode ? (
-                  <Sun size={18} className="text-[#54656f] dark:text-[#aebac1]" />
-                ) : (
-                  <Moon size={18} className="text-[#54656f] dark:text-[#aebac1]" />
-                )}
-                <div>
-                  <p className="text-sm font-medium text-[#111b21] dark:text-white">Display mode</p>
-                  <p className="text-xs text-[#667781] dark:text-[#8696a0]">
-                    {darkMode ? 'Dark mode active' : 'Light mode active'}
-                  </p>
-                </div>
-              </div>
-              <span className="text-xs font-medium text-[var(--wa-accent)]">Switch</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenLinking}
-              className="flex w-full items-center justify-between px-4 py-3.5 text-left hover:bg-[#f5f6f6] dark:hover:bg-[#141c21] transition-colors"
-            >
-              <div>
-                <p className="text-sm font-medium text-[#111b21] dark:text-white">Linked device</p>
-                <p className="text-xs text-[#667781] dark:text-[#8696a0]">
-                  {connection.status === 'open' ? 'Connected directly to WhatsApp' : 'Not connected'}
-                </p>
               </div>
               <span className="text-xs font-medium text-[var(--wa-accent)]">Manage</span>
             </button>
@@ -966,7 +1730,7 @@ export function Sidebar({
               onClick={() => void onLogout()}
               className="flex w-full items-center gap-3 px-4 py-3.5 text-left text-red-600 dark:text-red-400 hover:bg-red-50/70 dark:hover:bg-red-950/25 transition-colors"
             >
-              <LogOut size={18} />
+              <LogOut size={17} />
               <span className="text-sm font-medium">Log out & unlink device</span>
             </button>
           </div>
@@ -1176,9 +1940,9 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Filter buttons */}
+      {/* Filter buttons + Custom Lists + Locked */}
       {!showArchived && (
-        <div className="flex items-center gap-2 px-3 pb-2.5 overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-1.5 px-3 pb-2.5 overflow-x-auto no-scrollbar">
           {(
             [
               { id: 'all', label: 'All' },
@@ -1200,6 +1964,66 @@ export function Sidebar({
               {f.label}
             </button>
           ))}
+          {labels.map((lbl) => {
+            const key = `label:${lbl.id}`;
+            const active = filter === key;
+            return (
+              <button
+                key={lbl.id}
+                type="button"
+                onClick={() => setFilter(active ? 'all' : key)}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'text-white'
+                    : 'bg-[#f0f2f5] dark:bg-[#1b242b] text-[#54656f] dark:text-[#8696a0] hover:bg-[#e9edef] dark:hover:bg-[#232f38]'
+                }`}
+                style={active ? { backgroundColor: lbl.color } : undefined}
+              >
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{ backgroundColor: active ? '#fff' : lbl.color }}
+                />
+                <span>{lbl.name}</span>
+              </button>
+            );
+          })}
+          {lockedChatJids.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (filter === 'locked') {
+                  setFilter('all');
+                  return;
+                }
+                if (onUnlockLockedFilter && appLockEnabled) {
+                  void onUnlockLockedFilter().then((ok) => {
+                    if (ok) setFilter('locked');
+                  });
+                } else {
+                  setFilter('locked');
+                }
+              }}
+              className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                filter === 'locked'
+                  ? 'bg-[var(--wa-accent)] text-white'
+                  : 'bg-[#f0f2f5] dark:bg-[#1b242b] text-[#54656f] dark:text-[#8696a0] hover:bg-[#e9edef] dark:hover:bg-[#232f38]'
+              }`}
+            >
+              <Lock size={12} />
+              <span>Locked</span>
+            </button>
+          )}
+          {onOpenLabels && (
+            <button
+              type="button"
+              onClick={onOpenLabels}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#f0f2f5] dark:bg-[#1b242b] text-[#54656f] dark:text-[#8696a0] hover:bg-[#e9edef] dark:hover:bg-[#232f38]"
+              title="Manage custom lists"
+              aria-label="Manage custom lists"
+            >
+              <Plus size={14} />
+            </button>
+          )}
         </div>
       )}
 
@@ -1264,8 +2088,10 @@ export function Sidebar({
             const pres = presence[chat.jid];
             const isTyping = pres?.state === 'composing';
             const isRecording = pres?.state === 'recording';
+            const isOnline = pres?.state === 'available' || isTyping || isRecording;
             const isMuted = chat.mutedUntil === -1 || chat.mutedUntil > Date.now();
             const isRowMenuOpen = rowMenuJid === chat.jid;
+            const compactRow = appearance.density === 'compact';
 
             return (
               <div
@@ -1279,7 +2105,9 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => onSelectChat(chat.jid)}
-                  className="flex min-w-0 flex-1 items-center gap-3.5 text-left py-[11px]"
+                  className={`flex min-w-0 flex-1 items-center gap-3.5 text-left ${
+                    compactRow ? 'py-[7px]' : 'py-[11px]'
+                  }`}
                 >
                   <Avatar
                     jid={chat.jid}
@@ -1287,11 +2115,16 @@ export function Sidebar({
                     url={chat.avatarUrl}
                     isGroup={chat.isGroup}
                     isNewsletter={chat.isNewsletter}
-                    size="md"
+                    size={compactRow ? 'sm' : 'md'}
+                    isOnline={appearance.showOnlineBadges && isOnline}
                     lazyFetch
                   />
 
-                  <div className="min-w-0 flex-1 border-b border-[#e9edef]/70 dark:border-[#1c262d] pb-[11px] -mb-[11px]">
+                  <div
+                    className={`min-w-0 flex-1 border-b border-[#e9edef]/70 dark:border-[#1c262d] ${
+                      compactRow ? 'pb-[7px] -mb-[7px]' : 'pb-[11px] -mb-[11px]'
+                    }`}
+                  >
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="truncate text-[16px] font-medium tracking-[-0.005em] text-[#111b21] dark:text-white">
                         {chat.name}
@@ -1303,31 +2136,46 @@ export function Sidebar({
                             : 'text-[#667781] dark:text-[#8696a0]'
                         }`}
                       >
-                        {formatChatListTime(chat.lastMessageTimestamp)}
+                        {appearance.showOnlineBadges && !chat.isGroup && pres?.state === 'available'
+                          ? 'online'
+                          : formatChatListTime(chat.lastMessageTimestamp)}
                       </span>
                     </div>
 
                     <div className="mt-0.5 flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1">
-                        {!isTyping && !isRecording && renderAck(chat)}
-                        <span
-                          className={`truncate text-[13.5px] ${
-                            isTyping || isRecording
-                              ? 'font-medium text-[var(--wa-accent)]'
-                              : chat.unreadCount > 0
+                        {!isTyping && !isRecording && !drafts[chat.jid] && renderAck(chat)}
+                        {isTyping ? (
+                          <span className="truncate text-[13.5px] font-medium text-[var(--wa-accent)]">
+                            typing…
+                          </span>
+                        ) : isRecording ? (
+                          <span className="truncate text-[13.5px] font-medium text-[var(--wa-accent)]">
+                            recording audio…
+                          </span>
+                        ) : drafts[chat.jid] ? (
+                          <span className="truncate text-[13.5px] text-[#667781] dark:text-[#8696a0]">
+                            <span className="font-semibold text-[var(--wa-accent)]">Draft: </span>
+                            {drafts[chat.jid]}
+                          </span>
+                        ) : (
+                          <span
+                            className={`truncate text-[13.5px] ${
+                              chat.unreadCount > 0
                                 ? 'font-medium text-[#3b4a54] dark:text-[#d1d7db]'
                                 : 'text-[#667781] dark:text-[#8696a0]'
-                          }`}
-                        >
-                          {isTyping
-                            ? 'typing…'
-                            : isRecording
-                              ? 'recording audio…'
-                              : chat.lastMessagePreview || chat.phone || 'Tap to open chat'}
-                        </span>
+                            }`}
+                          >
+                            {chat.lastMessagePreview ||
+                              (appearance.showOnlineBadges && pres?.lastSeen && !chat.isGroup
+                                ? formatLastSeen(pres.lastSeen)
+                                : chat.phone || 'Tap to open chat')}
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5 transition-all group-hover:pr-5">
+                        {lockedSet.has(chat.jid) && <Lock size={13} className="text-[var(--wa-accent)]" />}
                         {isMuted && <BellOff size={14} className="text-[#8696a0]" />}
                         {chat.pinned && <Pin size={14} className="text-[#8696a0] rotate-45" />}
                         {chat.unreadCount > 0 && (

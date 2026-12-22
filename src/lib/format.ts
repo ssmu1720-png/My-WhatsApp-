@@ -199,3 +199,96 @@ export function exportChatToTxt(
   URL.revokeObjectURL(url);
 }
 
+export function extensionForMime(mime?: string, fallback = 'bin'): string {
+  const base = (mime ?? '').split(';')[0].trim().toLowerCase();
+  const map: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'video/mp4': 'mp4',
+    'video/webm': 'webm',
+    'video/quicktime': 'mov',
+    'video/3gpp': '3gp',
+    'audio/mpeg': 'mp3',
+    'audio/mp3': 'mp3',
+    'audio/mp4': 'm4a',
+    'audio/ogg': 'ogg',
+    'audio/opus': 'opus',
+    'audio/wav': 'wav',
+    'audio/webm': 'webm',
+    'application/pdf': 'pdf',
+  };
+  return map[base] || fallback;
+}
+
+export function sanitizeDownloadName(raw: string, extFallback = 'bin'): string {
+  const cleaned = raw
+    .replace(/[/\\:*?"<>|\r\n]+/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 96);
+  if (!cleaned) return `media_${Date.now()}.${extFallback}`;
+  return /\.[a-zA-Z0-9]{2,5}$/.test(cleaned) ? cleaned : `${cleaned}.${extFallback}`;
+}
+
+export async function downloadMediaUrl(
+  rawUrl: string,
+  suggestedName?: string,
+  mimeHint?: string
+): Promise<boolean> {
+  if (!rawUrl) return false;
+  const ext = extensionForMime(mimeHint, 'bin');
+  const fileName = sanitizeDownloadName(suggestedName || `chatdesk_media_${Date.now()}`, ext);
+
+  let targetUrl = rawUrl;
+  if (rawUrl.startsWith('/api/media/')) {
+    const sep = rawUrl.includes('?') ? '&' : '?';
+    targetUrl = `${rawUrl}${sep}download=1&name=${encodeURIComponent(fileName)}`;
+  }
+
+  try {
+    if (rawUrl.startsWith('blob:') || rawUrl.startsWith('data:')) {
+      const a = document.createElement('a');
+      a.href = rawUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return true;
+    }
+
+    const res = await fetch(targetUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const resolvedExt = extensionForMime(blob.type || mimeHint, ext);
+    const finalName = sanitizeDownloadName(suggestedName || fileName, resolvedExt);
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = finalName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+    return true;
+  } catch {
+    // Fallback to direct anchor download (never window.open)
+    try {
+      const a = document.createElement('a');
+      a.href = targetUrl;
+      a.download = fileName;
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+
+

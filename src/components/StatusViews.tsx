@@ -1,15 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
+  Camera,
+  Check,
   ChevronLeft,
   ChevronRight,
   Disc3,
+  Download,
+  FolderOpen,
   Heart,
   Image as ImageIcon,
+  ImageOff,
   Loader2,
   Mic,
   Music2,
   Pause,
   Play,
+  Plus,
   RotateCcw,
   Send,
   Square,
@@ -22,8 +28,15 @@ import {
   X,
 } from 'lucide-react';
 import type { StatusItem } from '../../shared/types.ts';
-import { formatChatListTime, formatDuration, formatTime, isSafeUrl } from '../lib/format.ts';
+import {
+  downloadMediaUrl,
+  formatChatListTime,
+  formatDuration,
+  formatTime,
+  isSafeUrl,
+} from '../lib/format.ts';
 import { Avatar } from './Avatar.tsx';
+import { CameraCaptureModal } from './CameraCaptureModal.tsx';
 
 export type StatusCreatorTab = 'text' | 'media' | 'voice' | 'music';
 export type MusicStickerStyle = 'pill' | 'vinyl' | 'cassette' | 'card';
@@ -291,6 +304,8 @@ export function PostStatusModal({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
 
   const mediaInputRef = useRef<HTMLInputElement>(null);
   const musicInputRef = useRef<HTMLInputElement>(null);
@@ -390,8 +405,11 @@ export function PostStatusModal({
   const handleSelectMedia = async (file: File | undefined) => {
     if (!file) return;
     setError(null);
-    const isVideo = file.type.startsWith('video/');
-    const isImage = file.type.startsWith('image/');
+    const lower = file.name.toLowerCase();
+    const isVideo =
+      file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|3gp|mkv)$/i.test(lower);
+    const isImage =
+      file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i.test(lower);
     if (!isVideo && !isImage) {
       setError('Please select a photo (JPG, PNG, WebP) or video (MP4, WebM, MOV).');
       return;
@@ -403,19 +421,63 @@ export function PostStatusModal({
     try {
       const { base64, mimetype } = await readFileAsBase64(file);
       const previewUrl = URL.createObjectURL(file);
+      const resolvedMime = isVideo
+        ? mimetype !== 'application/octet-stream'
+          ? mimetype
+          : 'video/mp4'
+        : mimetype !== 'application/octet-stream'
+          ? mimetype
+          : 'image/jpeg';
       setMediaFile((prev) => {
         if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
         return {
           kind: isVideo ? 'video' : 'image',
           base64,
-          mimetype: isVideo ? mimetype || 'video/mp4' : mimetype || 'image/jpeg',
+          mimetype: resolvedMime,
           previewUrl,
           name: file.name,
         };
       });
+      setTab('media');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load media.');
     }
+  };
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file' && (item.type.startsWith('image/') || item.type.startsWith('video/'))) {
+          const f = item.getAsFile();
+          if (f) {
+            e.preventDefault();
+            void handleSelectMedia(f);
+            break;
+          }
+        }
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !cameraOpen && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('paste', onPaste);
+      window.removeEventListener('keydown', onKey);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraOpen, busy, onClose]);
+
+  const handleDropMedia = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    const f = e.dataTransfer?.files?.[0];
+    if (f) void handleSelectMedia(f);
   };
 
   const handleSelectAudio = async (file: File | undefined) => {
@@ -592,7 +654,15 @@ export function PostStatusModal({
           {/* Live Story Preview */}
           <div className="flex flex-col items-center justify-center bg-[#0b1014] p-4 sm:p-5">
             <div
-              className="relative flex aspect-[9/15] w-full max-w-[290px] flex-col items-center justify-center overflow-hidden rounded-3xl shadow-2xl ring-1 ring-white/10"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDropMedia}
+              className={`relative flex aspect-[9/15] w-full max-w-[290px] flex-col items-center justify-center overflow-hidden rounded-3xl shadow-2xl ring-2 transition-all ${
+                dragging ? 'ring-[var(--wa-accent)] scale-[1.01]' : 'ring-white/10'
+              }`}
               style={{ background: bg.gradient }}
             >
               {tab === 'media' && mediaFile?.kind === 'image' && (
@@ -611,18 +681,32 @@ export function PostStatusModal({
                 />
               )}
               {tab === 'media' && !mediaFile && (
-                <button
-                  type="button"
-                  onClick={() => mediaInputRef.current?.click()}
-                  className="flex flex-col items-center gap-2.5 rounded-2xl border border-dashed border-white/40 bg-black/25 px-6 py-8 text-white hover:bg-black/35 transition-colors"
-                >
+                <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-white/40 bg-black/25 px-5 py-6 text-white text-center mx-4">
                   <div className="flex items-center gap-2">
                     <ImageIcon size={24} />
                     <Video size={24} />
                   </div>
-                  <span className="text-sm font-semibold">Tap to upload photo or video</span>
-                  <span className="text-[11px] text-white/75">JPG, PNG, WebP, MP4, WebM · Max 20 MB</span>
-                </button>
+                  <p className="text-sm font-semibold">Add a photo or video</p>
+                  <p className="text-[11px] text-white/75">Drop, paste, capture, or pick from storage · Max 20 MB</p>
+                  <div className="flex flex-col w-full gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setCameraOpen(true)}
+                      className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] px-4 py-2 text-xs font-bold text-white transition-colors"
+                    >
+                      <Camera size={14} />
+                      <span>Open camera</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => mediaInputRef.current?.click()}
+                      className="flex w-full items-center justify-center gap-2 rounded-full bg-white/15 hover:bg-white/25 px-4 py-2 text-xs font-semibold text-white transition-colors"
+                    >
+                      <FolderOpen size={14} />
+                      <span>Choose from storage</span>
+                    </button>
+                  </div>
+                </div>
               )}
 
               {tab === 'text' && (
@@ -770,17 +854,42 @@ export function PostStatusModal({
               </div>
             )}
 
-            {/* Media upload + caption */}
+            {/* Media capture / upload + caption */}
             {tab === 'media' && (
-              <div className="space-y-3">
-                <button
-                  type="button"
-                  onClick={() => mediaInputRef.current?.click()}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-[#8696a0]/60 bg-[#f5f7f8] dark:bg-[#1b2730] px-3 py-3 text-xs font-semibold text-[#111b21] dark:text-white hover:border-[var(--wa-accent)] transition-colors"
-                >
-                  <Upload size={15} />
-                  <span>{mediaFile ? `Replace: ${mediaFile.name.slice(0, 22)}` : 'Upload photo or video'}</span>
-                </button>
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCameraOpen(true)}
+                    className="flex items-center justify-center gap-1.5 rounded-xl bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] px-3 py-2.5 text-xs font-bold text-white transition-colors"
+                  >
+                    <Camera size={14} />
+                    <span>Camera</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => mediaInputRef.current?.click()}
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-[#8696a0]/60 bg-[#f5f7f8] dark:bg-[#1b2730] px-3 py-2.5 text-xs font-semibold text-[#111b21] dark:text-white hover:border-[var(--wa-accent)] transition-colors"
+                  >
+                    <Upload size={14} />
+                    <span>Storage</span>
+                  </button>
+                </div>
+                {mediaFile && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f5f7f8] dark:bg-[#1b2730] px-2.5 py-1.5 text-[11px] text-[#54656f] dark:text-[#aebac1]">
+                    <span className="truncate">{mediaFile.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        URL.revokeObjectURL(mediaFile.previewUrl);
+                        setMediaFile(null);
+                      }}
+                      className="shrink-0 font-semibold text-red-500 hover:underline"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
                 <input
                   type="text"
                   value={text}
@@ -962,6 +1071,19 @@ export function PostStatusModal({
           </div>
         </div>
       </div>
+
+      {cameraOpen && (
+        <CameraCaptureModal
+          title="Capture status"
+          submitLabel="Use for status"
+          maxVideoSeconds={30}
+          showCaption={false}
+          onCapture={async ({ file }) => {
+            await handleSelectMedia(file);
+          }}
+          onClose={() => setCameraOpen(false)}
+        />
+      )}
     </div>
   );
 }
@@ -974,6 +1096,7 @@ interface StatusViewerProps {
   onReact: (id: string, emoji: string) => Promise<void>;
   onReply: (id: string, text: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onAddStatus?: (tab?: StatusCreatorTab) => void;
   onNextAuthor?: () => void;
   onPrevAuthor?: () => void;
 }
@@ -986,9 +1109,11 @@ export function StatusViewer({
   onReact,
   onReply,
   onDelete,
+  onAddStatus,
   onNextAuthor,
   onPrevAuthor,
 }: StatusViewerProps) {
+  const authorKey = items[0]?.fromMe ? '__me__' : items[0]?.authorJid ?? '';
   const safeInitial = Math.min(Math.max(0, initialIndex), Math.max(0, items.length - 1));
   const [index, setIndex] = useState(safeInitial);
   const [progress, setProgress] = useState(0);
@@ -999,6 +1124,11 @@ export function StatusViewer({
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [reactionBurst, setReactionBurst] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaFailed, setMediaFailed] = useState(false);
+  const [mediaRetry, setMediaRetry] = useState(0);
+  const [downloading, setDownloading] = useState(false);
+  const [downloaded, setDownloaded] = useState(false);
   const [myReactions, setMyReactions] = useState<Record<string, string>>(() => {
     try {
       const raw = window.localStorage.getItem('chatdesk_status_reactions');
@@ -1012,18 +1142,29 @@ export function StatusViewer({
   const audioRef = useRef<HTMLAudioElement>(null);
   const elapsedRef = useRef(0);
   const durationRef = useRef(6000);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const onViewedRef = useRef(onViewed);
+  onViewedRef.current = onViewed;
 
-  const current = items[index] ?? null;
+  const clampedIndex = Math.min(Math.max(0, index), Math.max(0, items.length - 1));
+  const current = items[clampedIndex] ?? null;
 
+  // Reset slide index ONLY when switching author (NOT when `items` or unviewed index shifts after marking viewed!)
   useEffect(() => {
     setIndex(Math.min(Math.max(0, initialIndex), Math.max(0, items.length - 1)));
-  }, [items, initialIndex]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authorKey]);
 
+  // Reset progress/media state ONLY when the active status ID changes
   useEffect(() => {
     if (!current) return;
     elapsedRef.current = 0;
     setProgress(0);
     setAutoplayBlocked(false);
+    setMediaFailed(false);
+    setMediaRetry(0);
+    setDownloaded(false);
+    setMediaLoading(current.kind === 'image' || current.kind === 'video');
     const defaultMs = current.seconds && current.seconds > 0
       ? Math.min(30000, Math.max(4000, current.seconds * 1000))
       : current.kind === 'video' || current.kind === 'audio'
@@ -1031,50 +1172,54 @@ export function StatusViewer({
         : 6000;
     durationRef.current = defaultMs;
     if (!current.viewed) {
-      onViewed(current.id);
+      onViewedRef.current(current.id);
     }
-  }, [current, onViewed]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.id]);
 
   const goNext = useCallback(() => {
-    if (index + 1 < items.length) {
-      setIndex((i) => i + 1);
+    if (clampedIndex + 1 < items.length) {
+      setIndex(clampedIndex + 1);
     } else if (onNextAuthor) {
       onNextAuthor();
     } else {
       onClose();
     }
-  }, [index, items.length, onNextAuthor, onClose]);
+  }, [clampedIndex, items.length, onNextAuthor, onClose]);
 
   const goPrev = useCallback(() => {
-    if (index > 0) {
-      setIndex((i) => i - 1);
+    if (clampedIndex > 0) {
+      setIndex(clampedIndex - 1);
     } else if (onPrevAuthor) {
       onPrevAuthor();
     } else {
       elapsedRef.current = 0;
       setProgress(0);
     }
-  }, [index, onPrevAuthor]);
+  }, [clampedIndex, onPrevAuthor]);
 
-  // Auto-advance progress bar (100ms tick reduces React re-renders while CSS smooths the bar)
+  // Auto-advance progress bar (pauses cleanly while buffering/loading media or failed)
   useEffect(() => {
-    if (!current || paused) return;
-    const tickMs = 100;
+    if (!current || paused || mediaLoading) return;
+    const tickMs = 80;
     const timer = window.setInterval(() => {
       const vid = videoRef.current;
       const aud = audioRef.current;
-      if (current.kind === 'video' && vid && Number.isFinite(vid.duration) && vid.duration > 0) {
-        const pct = Math.min(100, (vid.currentTime / vid.duration) * 100);
-        setProgress(pct);
-        if (vid.ended) goNext();
+      if (current.kind === 'video' && vid && !mediaFailed) {
+        if (Number.isFinite(vid.duration) && vid.duration > 0) {
+          const pct = Math.min(100, (vid.currentTime / vid.duration) * 100);
+          setProgress(pct);
+          if (vid.ended) goNext();
+        }
         return;
       }
-      if (current.kind === 'audio' && aud && Number.isFinite(aud.duration) && aud.duration > 0) {
+      if (current.kind === 'audio' && aud && !mediaFailed && Number.isFinite(aud.duration) && aud.duration > 0) {
         const pct = Math.min(100, (aud.currentTime / aud.duration) * 100);
         setProgress(pct);
         if (aud.ended) goNext();
         return;
       }
+      if (mediaFailed) return;
       elapsedRef.current += tickMs;
       const pct = Math.min(100, (elapsedRef.current / durationRef.current) * 100);
       setProgress(pct);
@@ -1083,7 +1228,7 @@ export function StatusViewer({
       }
     }, tickMs);
     return () => window.clearInterval(timer);
-  }, [current, paused, goNext]);
+  }, [current?.id, current?.kind, paused, mediaLoading, mediaFailed, goNext]);
 
   // Sync media playback & pause/mute
   useEffect(() => {
@@ -1132,11 +1277,42 @@ export function StatusViewer({
 
   if (!current) return null;
 
-  const mediaSrc = current.mediaUrl && isSafeUrl(current.mediaUrl) ? current.mediaUrl : null;
+  const baseMediaSrc = current.mediaUrl && isSafeUrl(current.mediaUrl) ? current.mediaUrl : null;
+  const mediaSrc = baseMediaSrc
+    ? mediaRetry > 0
+      ? `${baseMediaSrc}${baseMediaSrc.includes('?') ? '&' : '?'}r=${mediaRetry}`
+      : baseMediaSrc
+    : null;
+  const downloadableSrc = baseMediaSrc || audioSrc;
   const hasMusicOverlay = Boolean(
     current.kind !== 'audio' && (current.musicTitle || current.audioUrl)
   );
   const canToggleAudio = current.kind === 'video' || Boolean(audioSrc);
+
+  const handleDownloadStatus = async () => {
+    if (!downloadableSrc || downloading) return;
+    setDownloading(true);
+    setPaused(true);
+    try {
+      const ext =
+        current.kind === 'video' ? 'mp4' : current.kind === 'audio' ? 'mp3' : 'jpg';
+      const label = (current.fromMe ? 'my_status' : current.authorName)
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .slice(0, 24);
+      const ok = await downloadMediaUrl(
+        downloadableSrc,
+        `status_${label}_${current.id.slice(0, 6)}.${ext}`,
+        current.mimetype
+      );
+      if (ok) {
+        setDownloaded(true);
+        window.setTimeout(() => setDownloaded(false), 1800);
+      }
+    } finally {
+      setDownloading(false);
+      setPaused(false);
+    }
+  };
 
   const handleReact = async (emoji: string) => {
     setMyReactions((prev) => {
@@ -1198,6 +1374,24 @@ export function StatusViewer({
 
       {/* Main story card */}
       <div
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          touchStartRef.current = { x: t.clientX, y: t.clientY };
+        }}
+        onTouchEnd={(e) => {
+          const start = touchStartRef.current;
+          touchStartRef.current = null;
+          if (!start) return;
+          const t = e.changedTouches[0];
+          const dx = t.clientX - start.x;
+          const dy = t.clientY - start.y;
+          if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+            if (dx < 0) goNext();
+            else goPrev();
+          } else if (dy > 90 && Math.abs(dx) < 55) {
+            onClose();
+          }
+        }}
         className="relative flex h-full w-full sm:h-[92dvh] sm:max-w-[440px] flex-col overflow-hidden sm:rounded-3xl shadow-2xl"
         style={{ background: getBgStyle(current.backgroundColor) }}
       >
@@ -1207,9 +1401,9 @@ export function StatusViewer({
             {items.map((st, idx) => (
               <div key={st.id} className="h-[3px] flex-1 overflow-hidden rounded-full bg-white/30">
                 <div
-                  className="h-full rounded-full bg-white transition-[width] duration-100 ease-linear"
+                  className="h-full rounded-full bg-white transition-[width] duration-75 ease-linear"
                   style={{
-                    width: idx < index ? '100%' : idx === index ? `${progress}%` : '0%',
+                    width: idx < clampedIndex ? '100%' : idx === clampedIndex ? `${progress}%` : '0%',
                   }}
                 />
               </div>
@@ -1234,17 +1428,51 @@ export function StatusViewer({
                 <button
                   type="button"
                   onClick={() => setMuted((m) => !m)}
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition-colors"
                   title={muted ? 'Unmute' : 'Mute'}
+                  aria-label={muted ? 'Unmute' : 'Mute'}
                 >
                   {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                </button>
+              )}
+              {downloadableSrc && (
+                <button
+                  type="button"
+                  disabled={downloading}
+                  onClick={() => void handleDownloadStatus()}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition-colors"
+                  title="Download status"
+                  aria-label="Download status"
+                >
+                  {downloading ? (
+                    <Loader2 size={15} className="animate-spin" />
+                  ) : downloaded ? (
+                    <Check size={16} className="text-emerald-300" />
+                  ) : (
+                    <Download size={15} />
+                  )}
+                </button>
+              )}
+              {current.fromMe && onAddStatus && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onAddStatus('media');
+                  }}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition-colors"
+                  title="Add another status"
+                  aria-label="Add another status"
+                >
+                  <Plus size={16} />
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => setPaused((p) => !p)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition-colors"
                 title={paused ? 'Resume' : 'Pause'}
+                aria-label={paused ? 'Resume' : 'Pause'}
               >
                 {paused ? <Play size={15} /> : <Pause size={15} />}
               </button>
@@ -1255,6 +1483,7 @@ export function StatusViewer({
                   onClick={() => void handleDelete()}
                   className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-red-500/80 transition-colors"
                   title="Delete status"
+                  aria-label="Delete status"
                 >
                   {deleting ? <Loader2 size={15} className="animate-spin" /> : <Trash2 size={15} />}
                 </button>
@@ -1262,7 +1491,7 @@ export function StatusViewer({
               <button
                 type="button"
                 onClick={onClose}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20 transition-colors"
                 aria-label="Close"
               >
                 <X size={18} />
@@ -1287,7 +1516,8 @@ export function StatusViewer({
 
         {/* Tap zones for prev/next & hold-to-pause */}
         <div
-          className="relative flex flex-1 items-center justify-center overflow-hidden"
+          key={current.id}
+          className="animate-status-in relative flex flex-1 items-center justify-center overflow-hidden"
           onPointerDown={() => setPaused(true)}
           onPointerUp={() => setPaused(false)}
           onPointerLeave={() => setPaused(false)}
@@ -1315,24 +1545,68 @@ export function StatusViewer({
           />
 
           {/* Story Content */}
-          {current.kind === 'image' && mediaSrc && (
+          {(current.kind === 'image' || current.kind === 'video') && mediaLoading && !mediaFailed && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/35">
+              <Loader2 size={30} className="animate-spin text-white/90" />
+            </div>
+          )}
+
+          {(current.kind === 'image' || current.kind === 'video') && (mediaFailed || !mediaSrc) && (
+            <div className="z-20 flex flex-col items-center gap-3 rounded-2xl bg-black/55 px-6 py-5 text-white text-center">
+              <ImageOff size={28} className="text-white/75" />
+              <p className="text-sm font-medium">
+                {current.kind === 'video' ? 'Could not load video status' : 'Could not load photo status'}
+              </p>
+              {baseMediaSrc && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMediaFailed(false);
+                    setMediaLoading(true);
+                    setMediaRetry((r) => r + 1);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/20 hover:bg-white/30 px-4 py-1.5 text-xs font-semibold"
+                >
+                  <RotateCcw size={13} />
+                  <span>Retry</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {current.kind === 'image' && mediaSrc && !mediaFailed && (
             <img
               src={mediaSrc}
               alt={current.text || 'Status image'}
+              onLoad={() => setMediaLoading(false)}
+              onError={() => {
+                setMediaLoading(false);
+                setMediaFailed(true);
+              }}
               className="h-full w-full object-contain bg-black"
             />
           )}
 
-          {current.kind === 'video' && mediaSrc && (
+          {current.kind === 'video' && mediaSrc && !mediaFailed && (
             <video
-              key={current.id}
+              key={`${current.id}-${mediaRetry}`}
               ref={videoRef}
               src={mediaSrc}
               autoPlay
               playsInline
               muted={muted}
+              onLoadedData={() => setMediaLoading(false)}
+              onWaiting={() => setMediaLoading(true)}
+              onPlaying={() => {
+                setMediaLoading(false);
+                setAutoplayBlocked(false);
+              }}
+              onError={() => {
+                setMediaLoading(false);
+                setMediaFailed(true);
+              }}
               onEnded={goNext}
-              onPlay={() => setAutoplayBlocked(false)}
               className="h-full w-full object-contain bg-black"
             />
           )}

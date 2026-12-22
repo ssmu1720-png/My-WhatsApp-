@@ -25,6 +25,7 @@ import {
 } from './store.ts';
 import type {
   CallLogItem,
+  ChatLabel,
   ChatMessage,
   ChatSummary,
   ConnectionSnapshot,
@@ -34,9 +35,12 @@ import type {
   MeProfile,
   MessageAck,
   MessageKind,
+  PinnedMessageEntry,
   PresenceInfo,
   PrivacySettings,
   QuotedInfo,
+  ReminderItem,
+  ScheduledMessageItem,
   ServerEvent,
   StatusItem,
 } from '../shared/types.ts';
@@ -153,6 +157,7 @@ export class WhatsAppManager {
   private cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
   private credsSaveQueue: Promise<void> = Promise.resolve();
   private avatarInFlight = new Map<string, Promise<string | null>>();
+  private mediaInFlight = new Map<string, Promise<{ path: string; mime: string } | null>>();
 
   private connection: ConnectionSnapshot = {
     status: 'idle',
@@ -165,6 +170,8 @@ export class WhatsAppManager {
     library: 'Casper-Tech Baileys (xspacesocket 1.3.4)',
   };
 
+  private schedulerTimer: NodeJS.Timeout | null = null;
+
   constructor() {
     ensureDirs();
     if (this.hasSavedSession()) {
@@ -172,6 +179,10 @@ export class WhatsAppManager {
         void this.connect();
       }, 400);
     }
+    this.schedulerTimer = setInterval(() => {
+      void this.processDueScheduledMessages();
+    }, 15_000);
+    this.schedulerTimer.unref?.();
   }
 
   public hasSavedSession(): boolean {
@@ -214,6 +225,15 @@ export class WhatsAppManager {
       statuses: this.store.getSortedStatuses(),
       calls: this.store.getSortedCalls(),
       blockedJids: Array.from(this.store.blockedJids),
+      pinnedMessages: this.store.getPinnedMessagesObject(),
+      scheduledMessages: Array.from(this.store.scheduledMessages.values()).sort(
+        (a, b) => a.scheduledFor - b.scheduledFor
+      ),
+      reminders: Array.from(this.store.reminders.values()).sort(
+        (a, b) => a.remindAt - b.remindAt
+      ),
+      chatLabels: this.store.chatLabels,
+      chatLabelAssignments: this.store.getChatLabelAssignmentsObject(),
     };
   }
 
@@ -280,7 +300,7 @@ export class WhatsAppManager {
         msgRetryCounterCache: msgRetryCounterCache as never,
         generateHighQualityLinkPreview: false,
         syncFullHistory: false,
-        markOnlineOnConnect: false,
+        markOnlineOnConnect: true,
         keepAliveIntervalMs: 25_000,
         connectTimeoutMs: 60_000,
         defaultQueryTimeoutMs: 60_000,
@@ -364,6 +384,16 @@ export class WhatsAppManager {
           void this.refreshOwnProfile(jid);
           void this.syncParticipatingGroups();
           void this.syncBlocklist();
+          setTimeout(() => {
+            const recentDirect = this.store
+              .getSortedChats(40)
+              .filter((c) => !c.isGroup && !c.isNewsletter && !c.isBroadcast)
+              .slice(0, 20)
+              .map((c) => c.jid);
+            if (recentDirect.length > 0) {
+              void this.subscribePresenceBatch(recentDirect);
+            }
+          }, 1200);
         }
 
         if (connection === 'close') {
@@ -743,14 +773,36 @@ export class WhatsAppManager {
 
       sock.ev.on('presence.update', ({ id, presences }) => {
         const chatJid = jidNormalizedUser(id);
+        const altJid = this.store.getAltJid(chatJid);
+        const targets = altJid && altJid !== chatJid ? [chatJid, altJid] : [chatJid];
         for (const [participantJid, info] of Object.entries(presences ?? {})) {
+          const normParticipant = jidNormalizedUser(participantJid);
+          const nextState = (info.lastKnownPresence as PresenceInfo['state']) || 'unavailable';
+          const prev = this.store.presence.get(chatJid) ?? (altJid ? this.store.presence.get(altJid) : undefined);
+          let lastSeen = info.lastSeen ? toNumberTs(info.lastSeen) : undefined;
+          if (!lastSeen) {
+            if (
+              (nextState === 'unavailable' || nextState === 'paused') &&
+              prev &&
+              (prev.state === 'available' || prev.state === 'composing' || prev.state === 'recording')
+            ) {
+              lastSeen = Date.now();
+            } else if (prev?.lastSeen) {
+              lastSeen = prev.lastSeen;
+            }
+          }
           const p: PresenceInfo = {
-            state: (info.lastKnownPresence as PresenceInfo['state']) || 'unavailable',
-            lastSeen: info.lastSeen ? toNumberTs(info.lastSeen) : undefined,
-            participantJid: jidNormalizedUser(participantJid),
+            state: nextState,
+            lastSeen,
+            participantJid: normParticipant,
           };
-          this.store.presence.set(chatJid, p);
-          this.emit({ type: 'presence:update', payload: { jid: chatJid, info: p } });
+          for (const targetJid of targets) {
+            this.store.presence.set(targetJid, p);
+            this.emit({ type: 'presence:update', payload: { jid: targetJid, info: p } });
+          }
+          if (lastSeen) {
+            this.store.scheduleSave();
+          }
         }
       });
 
@@ -1221,6 +1273,28 @@ export class WhatsAppManager {
       type: 'messages:upsert',
       payload: { chatJid: remoteJid, messages: [stored] },
     });
+
+    // Persist raw media message metadata & pre-cache small recent media so photos/videos/stickers open immediately
+    if (
+      media &&
+      (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'sticker')
+    ) {
+      this.store.recordRawMediaMessage(id, raw);
+      const isRecent = Date.now() - timestamp < 24 * 60 * 60 * 1000;
+      const smallEnough = !media.fileSize || media.fileSize <= 12 * 1024 * 1024;
+      if (isRecent && smallEnough && !media.url && !findCachedMediaById(id)) {
+        void this.getOrDownloadMedia(id).then((found) => {
+          if (found) {
+            const latest = this.store.findMessage(id, remoteJid);
+            if (latest?.media && !latest.media.url) {
+              latest.media = { ...latest.media, url: `/api/media/${encodeURIComponent(id)}` };
+              this.store.upsertMessage(latest);
+              this.emit({ type: 'messages:update', payload: [latest] });
+            }
+          }
+        });
+      }
+    }
   }
 
   private ingestStatus(raw: WAMessage): void {
@@ -1292,6 +1366,14 @@ export class WhatsAppManager {
     this.store.statusesUpdatedAt = Date.now();
     this.store.scheduleSave();
     this.emit({ type: 'status:upsert', payload: [item] });
+
+    if (kind !== 'text') {
+      this.store.recordRawMediaMessage(id, raw);
+      const isRecent = Date.now() - item.timestamp < 24 * 60 * 60 * 1000;
+      if (isRecent && !findCachedMediaById(id)) {
+        void this.getOrDownloadMedia(id);
+      }
+    }
   }
 
   private ensureSocket(): WASocket {
@@ -1649,6 +1731,9 @@ export class WhatsAppManager {
     const existing = this.store.findMessage(messageId, normJid);
     if (!existing) throw new Error('Message not found.');
     if (!existing.fromMe) throw new Error('You can only edit your own messages.');
+    if (existing.kind === 'revoked') throw new Error('Cannot edit a deleted message.');
+    if (existing.kind !== 'text') throw new Error('Only text messages can be edited.');
+    if (existing.text.trim() === trimmed) return existing;
 
     await sock.sendMessage(normJid, {
       text: trimmed,
@@ -1956,10 +2041,27 @@ export class WhatsAppManager {
 
   public async subscribePresence(chatJid: string): Promise<void> {
     if (!this.sock || this.connection.status !== 'open') return;
-    try {
-      await this.sock.presenceSubscribe(jidNormalizedUser(chatJid));
-    } catch {
-      // ignore
+    const norm = jidNormalizedUser(chatJid);
+    const alt = this.store.getAltJid(norm);
+    const targets = alt && alt !== norm ? [norm, alt] : [norm];
+    for (const target of targets) {
+      if (target.endsWith('@newsletter') || target.endsWith('@broadcast')) continue;
+      try {
+        await this.sock.presenceSubscribe(target);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public async subscribePresenceBatch(jids: string[]): Promise<void> {
+    if (!this.sock || this.connection.status !== 'open') return;
+    const unique = Array.from(new Set(jids.slice(0, 25).map((j) => jidNormalizedUser(j))));
+    for (const jid of unique) {
+      if (jid.endsWith('@g.us') || jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) {
+        continue;
+      }
+      await this.subscribePresence(jid);
     }
   }
 
@@ -2199,38 +2301,70 @@ export class WhatsAppManager {
   }
 
   public async getOrDownloadMedia(id: string): Promise<{ path: string; mime: string } | null> {
-    const cached = findCachedMediaById(id);
+    const cleanId = id.replace(/\.[^/.]+$/, '');
+    const cached = findCachedMediaById(id) ?? (cleanId !== id ? findCachedMediaById(cleanId) : null);
     if (cached) return cached;
 
-    const raw = this.store.rawMessages.get(id) as WAMessage | undefined;
+    const existingTask = this.mediaInFlight.get(cleanId);
+    if (existingTask) return existingTask;
+
+    const raw = (this.store.rawMessages.get(id) ??
+      this.store.rawMessages.get(cleanId)) as WAMessage | undefined;
     if (!raw || !this.sock) return null;
 
-    try {
-      const buffer = await downloadMediaMessage(
-        raw,
-        'buffer',
-        {},
-        {
-          logger: silentLogger,
-          reuploadRequest: this.sock.updateMediaMessage,
+    const task = (async () => {
+      const tryDownload = async (withReupload: boolean): Promise<Buffer | null> => {
+        const buffer = await downloadMediaMessage(
+          raw,
+          'buffer',
+          {},
+          withReupload && this.sock
+            ? {
+                logger: silentLogger,
+                reuploadRequest: this.sock.updateMediaMessage,
+              }
+            : undefined
+        );
+        return Buffer.isBuffer(buffer) ? buffer : null;
+      };
+
+      try {
+        let buffer: Buffer | null = null;
+        try {
+          buffer = await tryDownload(true);
+        } catch (firstErr) {
+          console.warn(
+            `[media] reupload download failed for ${cleanId}, retrying direct:`,
+            (firstErr as Error)?.message ?? firstErr
+          );
+          buffer = await tryDownload(false);
         }
-      );
-      if (!Buffer.isBuffer(buffer)) return null;
-      const { content } = unwrapMessageContent(raw.message);
-      const mime =
-        content?.imageMessage?.mimetype ||
-        content?.videoMessage?.mimetype ||
-        content?.audioMessage?.mimetype ||
-        content?.stickerMessage?.mimetype ||
-        content?.documentMessage?.mimetype ||
-        'application/octet-stream';
-      const fileName = content?.documentMessage?.fileName ?? undefined;
-      const saved = saveMediaBuffer(id, buffer, mime, fileName);
-      if (!saved) return null;
-      return findCachedMediaById(saved.fileName);
-    } catch {
-      return null;
-    }
+        if (!buffer || buffer.length === 0) return null;
+        const { content } = unwrapMessageContent(raw.message);
+        const storedMsg = this.store.findMessage(cleanId);
+        const mime =
+          content?.imageMessage?.mimetype ||
+          content?.videoMessage?.mimetype ||
+          content?.audioMessage?.mimetype ||
+          content?.stickerMessage?.mimetype ||
+          content?.documentMessage?.mimetype ||
+          storedMsg?.media?.mimetype ||
+          'application/octet-stream';
+        const fileName =
+          content?.documentMessage?.fileName ?? storedMsg?.media?.fileName ?? undefined;
+        const saved = saveMediaBuffer(cleanId, buffer, mime, fileName);
+        if (!saved) return null;
+        return findCachedMediaById(saved.fileName);
+      } catch (err) {
+        console.warn(`[media] failed to download ${cleanId}:`, (err as Error)?.message ?? err);
+        return null;
+      } finally {
+        this.mediaInFlight.delete(cleanId);
+      }
+    })();
+
+    this.mediaInFlight.set(cleanId, task);
+    return task;
   }
 
   private collectStatusRecipients(): string[] {
@@ -2571,6 +2705,223 @@ export class WhatsAppManager {
       sent += 1;
     }
     return sent;
+  }
+
+  public async pinMessage(
+    chatJid: string,
+    messageId: string,
+    unpin = false,
+    durationSec = 604800
+  ): Promise<PinnedMessageEntry[]> {
+    const cleanJid = jidNormalizedUser(chatJid);
+    const list = [...(this.store.pinnedMessages.get(cleanJid) ?? [])];
+    const msg = this.store.findMessage(messageId, cleanJid);
+
+    if (this.sock && this.connection.status === 'open') {
+      try {
+        const key = {
+          remoteJid: cleanJid,
+          id: messageId,
+          fromMe: Boolean(msg?.fromMe),
+          participant: cleanJid.endsWith('@g.us') && !msg?.fromMe ? msg?.senderJid : undefined,
+        };
+        await this.sock.sendMessage(cleanJid, {
+          pin: key,
+          type: unpin ? 2 : 1,
+          time: unpin ? undefined : durationSec,
+        } as never);
+      } catch {
+        // Keep local pin state even if WhatsApp server rejects pin on older messages
+      }
+    }
+
+    let next: PinnedMessageEntry[];
+    if (unpin) {
+      next = list.filter((p) => p.messageId !== messageId);
+    } else {
+      const expiresAt = durationSec > 0 ? Date.now() + durationSec * 1000 : undefined;
+      const filtered = list.filter((p) => p.messageId !== messageId);
+      next = [
+        {
+          messageId,
+          pinnedAt: Date.now(),
+          pinnedBy: this.connection.me?.jid,
+          expiresAt,
+        },
+        ...filtered,
+      ].slice(0, 3);
+    }
+
+    if (next.length > 0) this.store.pinnedMessages.set(cleanJid, next);
+    else this.store.pinnedMessages.delete(cleanJid);
+    this.store.scheduleSave();
+    this.emit({ type: 'pin:update', payload: { chatJid: cleanJid, pins: next } });
+    return next;
+  }
+
+  public scheduleMessage(chatJid: string, text: string, scheduledFor: number): ScheduledMessageItem {
+    const cleanJid = jidNormalizedUser(chatJid);
+    const cleanText = text.trim();
+    if (!cleanJid || !cleanText) throw new Error('Chat and message text are required.');
+    const targetMs = Number(scheduledFor);
+    if (!Number.isFinite(targetMs) || targetMs < Date.now() + 5000) {
+      throw new Error('Scheduled time must be in the future.');
+    }
+    const item: ScheduledMessageItem = {
+      id: `sch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      chatJid: cleanJid,
+      text: cleanText.slice(0, 4000),
+      scheduledFor: targetMs,
+      createdAt: Date.now(),
+      status: 'pending',
+    };
+    this.store.scheduledMessages.set(item.id, item);
+    this.store.scheduleSave();
+    this.emit({ type: 'scheduled:upsert', payload: item });
+    return item;
+  }
+
+  public cancelScheduledMessage(id: string): void {
+    const item = this.store.scheduledMessages.get(id);
+    if (!item) return;
+    this.store.scheduledMessages.delete(id);
+    this.store.scheduleSave();
+    this.emit({ type: 'scheduled:delete', payload: id });
+  }
+
+  public listScheduledMessages(): ScheduledMessageItem[] {
+    return Array.from(this.store.scheduledMessages.values()).sort(
+      (a, b) => a.scheduledFor - b.scheduledFor
+    );
+  }
+
+  private isProcessingScheduled = false;
+  private async processDueScheduledMessages(): Promise<void> {
+    if (this.isProcessingScheduled) return;
+    if (!this.sock || this.connection.status !== 'open') return;
+    this.isProcessingScheduled = true;
+    try {
+      const now = Date.now();
+      for (const item of Array.from(this.store.scheduledMessages.values())) {
+        if (item.status !== 'pending' || item.scheduledFor > now) continue;
+        try {
+          await this.sendMessage({ chatJid: item.chatJid, kind: 'text', text: item.text });
+          const updated: ScheduledMessageItem = { ...item, status: 'sent', error: undefined };
+          this.store.scheduledMessages.set(item.id, updated);
+          this.emit({ type: 'scheduled:upsert', payload: updated });
+        } catch (err) {
+          const updated: ScheduledMessageItem = {
+            ...item,
+            status: 'failed',
+            error: err instanceof Error ? err.message : 'Failed to send.',
+          };
+          this.store.scheduledMessages.set(item.id, updated);
+          this.emit({ type: 'scheduled:upsert', payload: updated });
+        }
+        this.store.scheduleSave();
+      }
+    } finally {
+      this.isProcessingScheduled = false;
+    }
+  }
+
+  public addReminder(chatJid: string, messageId: string, text: string, remindAt: number): ReminderItem {
+    const cleanJid = jidNormalizedUser(chatJid);
+    const targetMs = Number(remindAt);
+    if (!cleanJid || !messageId) throw new Error('Chat and message are required.');
+    if (!Number.isFinite(targetMs) || targetMs < Date.now() + 5000) {
+      throw new Error('Reminder time must be in the future.');
+    }
+    const rem: ReminderItem = {
+      id: `rem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      chatJid: cleanJid,
+      messageId,
+      text: (text || 'Reminder').trim().slice(0, 240),
+      remindAt: targetMs,
+      done: false,
+      createdAt: Date.now(),
+    };
+    this.store.reminders.set(rem.id, rem);
+    this.store.scheduleSave();
+    this.emit({ type: 'reminder:upsert', payload: rem });
+    return rem;
+  }
+
+  public completeReminder(id: string, done = true): ReminderItem | null {
+    const existing = this.store.reminders.get(id);
+    if (!existing) return null;
+    const updated: ReminderItem = { ...existing, done };
+    this.store.reminders.set(id, updated);
+    this.store.scheduleSave();
+    this.emit({ type: 'reminder:upsert', payload: updated });
+    return updated;
+  }
+
+  public deleteReminder(id: string): void {
+    if (!this.store.reminders.has(id)) return;
+    this.store.reminders.delete(id);
+    this.store.scheduleSave();
+    this.emit({ type: 'reminder:delete', payload: id });
+  }
+
+  public listReminders(): ReminderItem[] {
+    return Array.from(this.store.reminders.values()).sort((a, b) => a.remindAt - b.remindAt);
+  }
+
+  public createLabel(name: string, color: string): ChatLabel {
+    const cleanName = name.trim().slice(0, 32);
+    if (!cleanName) throw new Error('Folder name is required.');
+    const safeColor = /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#1daa61';
+    const label: ChatLabel = {
+      id: `lbl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      color: safeColor,
+      createdAt: Date.now(),
+    };
+    this.store.chatLabels = [...this.store.chatLabels, label].slice(0, 30);
+    this.store.scheduleSave();
+    this.emit({
+      type: 'labels:update',
+      payload: {
+        labels: this.store.chatLabels,
+        assignments: this.store.getChatLabelAssignmentsObject(),
+      },
+    });
+    return label;
+  }
+
+  public deleteLabel(id: string): void {
+    this.store.chatLabels = this.store.chatLabels.filter((l) => l.id !== id);
+    for (const [jid, list] of this.store.chatLabelAssignments) {
+      const next = list.filter((x) => x !== id);
+      if (next.length > 0) this.store.chatLabelAssignments.set(jid, next);
+      else this.store.chatLabelAssignments.delete(jid);
+    }
+    this.store.scheduleSave();
+    this.emit({
+      type: 'labels:update',
+      payload: {
+        labels: this.store.chatLabels,
+        assignments: this.store.getChatLabelAssignmentsObject(),
+      },
+    });
+  }
+
+  public setChatLabels(chatJid: string, labelIds: string[]): string[] {
+    const cleanJid = jidNormalizedUser(chatJid);
+    const validIds = new Set(this.store.chatLabels.map((l) => l.id));
+    const next = Array.from(new Set(labelIds.filter((id) => validIds.has(id))));
+    if (next.length > 0) this.store.chatLabelAssignments.set(cleanJid, next);
+    else this.store.chatLabelAssignments.delete(cleanJid);
+    this.store.scheduleSave();
+    this.emit({
+      type: 'labels:update',
+      payload: {
+        labels: this.store.chatLabels,
+        assignments: this.store.getChatLabelAssignmentsObject(),
+      },
+    });
+    return next;
   }
 
   private async destroySocket(setManual: boolean): Promise<void> {

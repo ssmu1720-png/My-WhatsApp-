@@ -1,11 +1,17 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { BufferJSON } from 'xspacesocket';
 import type {
   CallLogItem,
+  ChatLabel,
   ChatMessage,
   ChatSummary,
   ContactRecord,
+  PinnedMessageEntry,
   PresenceInfo,
+  ReminderItem,
+  ScheduledMessageItem,
   SearchMessageHit,
   StatusItem,
 } from '../shared/types.ts';
@@ -15,6 +21,9 @@ export const AUTH_DIR = path.resolve(ROOT_DIR, '.wa_auth');
 export const STORE_DIR = path.resolve(ROOT_DIR, '.wa_store');
 export const MEDIA_DIR = path.resolve(ROOT_DIR, '.wa_media');
 const STATE_FILE = path.resolve(STORE_DIR, 'state.json');
+const RAW_MEDIA_FILE = path.resolve(STORE_DIR, 'raw_media.json');
+const LOCK_FILE = path.resolve(STORE_DIR, 'lock.json');
+const MAX_RAW_MEDIA_PERSIST = 120;
 
 const MAX_MESSAGES_PER_CHAT = 150;
 const MAX_STATUSES = 100;
@@ -82,6 +91,12 @@ export interface PersistedState {
   calls: CallLogItem[];
   lidToPn?: Record<string, string>;
   blockedJids?: string[];
+  presence?: Record<string, PresenceInfo>;
+  pinnedMessages?: Record<string, PinnedMessageEntry[]>;
+  scheduledMessages?: ScheduledMessageItem[];
+  reminders?: ReminderItem[];
+  chatLabels?: ChatLabel[];
+  chatLabelAssignments?: Record<string, string[]>;
   rawKeys: Record<string, { remoteJid?: string; id?: string; fromMe?: boolean; participant?: string }>;
 }
 
@@ -95,7 +110,14 @@ export class LocalStore {
   public lidToPn = new Map<string, string>();
   public pnToLid = new Map<string, string>();
   public blockedJids = new Set<string>();
+  public pinnedMessages = new Map<string, PinnedMessageEntry[]>();
+  public scheduledMessages = new Map<string, ScheduledMessageItem>();
+  public reminders = new Map<string, ReminderItem>();
+  public chatLabels: ChatLabel[] = [];
+  public chatLabelAssignments = new Map<string, string[]>();
   public rawMessages = new Map<string, unknown>(); // in-memory Baileys WAMessage for retries, forwards & media download
+  private rawMediaOrder: string[] = [];
+  private rawMediaSaveTimer: NodeJS.Timeout | null = null;
   public avatarCache = new Map<string, { url: string | null; fetchedAt: number }>();
   public statusesUpdatedAt = 0;
   public callsUpdatedAt = 0;
@@ -153,8 +175,98 @@ export class LocalStore {
           this.calls.set(call.id, call);
         }
       }
+      if (parsed.presence && typeof parsed.presence === 'object') {
+        for (const [jid, info] of Object.entries(parsed.presence)) {
+          if (info && typeof info === 'object') {
+            this.presence.set(jid, {
+              state: 'unavailable',
+              lastSeen: info.lastSeen,
+              participantJid: info.participantJid,
+            });
+          }
+        }
+      }
+      if (parsed.pinnedMessages && typeof parsed.pinnedMessages === 'object') {
+        for (const [jid, list] of Object.entries(parsed.pinnedMessages)) {
+          if (Array.isArray(list) && list.length > 0) {
+            this.pinnedMessages.set(jid, list.slice(0, 10));
+          }
+        }
+      }
+      if (Array.isArray(parsed.scheduledMessages)) {
+        for (const item of parsed.scheduledMessages) {
+          if (item && item.id) this.scheduledMessages.set(item.id, item);
+        }
+      }
+      if (Array.isArray(parsed.reminders)) {
+        for (const rem of parsed.reminders) {
+          if (rem && rem.id) this.reminders.set(rem.id, rem);
+        }
+      }
+      if (Array.isArray(parsed.chatLabels)) {
+        this.chatLabels = parsed.chatLabels.filter((l) => l && l.id && l.name).slice(0, 30);
+      }
+      if (parsed.chatLabelAssignments && typeof parsed.chatLabelAssignments === 'object') {
+        for (const [jid, ids] of Object.entries(parsed.chatLabelAssignments)) {
+          if (Array.isArray(ids) && ids.length > 0) {
+            this.chatLabelAssignments.set(jid, ids.map(String));
+          }
+        }
+      }
     } catch {
       // Ignore corrupt store file and start fresh
+    }
+    this.loadRawMediaMessages();
+  }
+
+  public recordRawMediaMessage(id: string, raw: unknown): void {
+    this.rawMessages.set(id, raw);
+    const idx = this.rawMediaOrder.indexOf(id);
+    if (idx >= 0) this.rawMediaOrder.splice(idx, 1);
+    this.rawMediaOrder.push(id);
+    if (this.rawMediaOrder.length > MAX_RAW_MEDIA_PERSIST) {
+      this.rawMediaOrder.splice(0, this.rawMediaOrder.length - MAX_RAW_MEDIA_PERSIST);
+    }
+    if (!this.rawMediaSaveTimer) {
+      this.rawMediaSaveTimer = setTimeout(() => {
+        this.rawMediaSaveTimer = null;
+        void this.saveRawMediaMessagesAsync();
+      }, 4500);
+    }
+  }
+
+  private loadRawMediaMessages(): void {
+    try {
+      if (!fs.existsSync(RAW_MEDIA_FILE)) return;
+      const rawText = fs.readFileSync(RAW_MEDIA_FILE, 'utf8');
+      const parsed = JSON.parse(rawText, BufferJSON.reviver) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object') return;
+      for (const [id, msg] of Object.entries(parsed)) {
+        this.rawMessages.set(id, msg);
+        this.rawMediaOrder.push(id);
+      }
+      if (this.rawMediaOrder.length > MAX_RAW_MEDIA_PERSIST) {
+        this.rawMediaOrder.splice(0, this.rawMediaOrder.length - MAX_RAW_MEDIA_PERSIST);
+      }
+    } catch {
+      // Ignore corrupt raw media cache
+    }
+  }
+
+  private async saveRawMediaMessagesAsync(): Promise<void> {
+    try {
+      ensureDirs();
+      const obj: Record<string, unknown> = {};
+      for (const id of this.rawMediaOrder) {
+        const msg = this.rawMessages.get(id);
+        if (msg) obj[id] = msg;
+      }
+      const tmp = `${RAW_MEDIA_FILE}.tmp`;
+      const serialized = JSON.stringify(obj, BufferJSON.replacer);
+      await fs.promises.writeFile(tmp, serialized, 'utf8');
+      await fs.promises.rename(tmp, RAW_MEDIA_FILE);
+    } catch {
+      // Best-effort persistence
     }
   }
 
@@ -223,6 +335,26 @@ export class LocalStore {
         .sort((a, b) => b.timestamp - a.timestamp)
         .slice(0, MAX_CALLS);
 
+      const presenceObj: Record<string, PresenceInfo> = {};
+      for (const [k, v] of this.presence) {
+        if (v.lastSeen) {
+          presenceObj[k] = {
+            state: 'unavailable',
+            lastSeen: v.lastSeen,
+            participantJid: v.participantJid,
+          };
+        }
+      }
+
+      const pinnedObj: Record<string, PinnedMessageEntry[]> = {};
+      for (const [k, v] of this.pinnedMessages) {
+        if (v.length > 0) pinnedObj[k] = v;
+      }
+      const labelAssignObj: Record<string, string[]> = {};
+      for (const [k, v] of this.chatLabelAssignments) {
+        if (v.length > 0) labelAssignObj[k] = v;
+      }
+
       const payload: PersistedState = {
         chats: chatsObj,
         contacts: contactsObj,
@@ -231,6 +363,12 @@ export class LocalStore {
         calls,
         lidToPn: lidToPnObj,
         blockedJids: Array.from(this.blockedJids),
+        presence: presenceObj,
+        pinnedMessages: pinnedObj,
+        scheduledMessages: Array.from(this.scheduledMessages.values()).slice(-120),
+        reminders: Array.from(this.reminders.values()).slice(-120),
+        chatLabels: this.chatLabels.slice(0, 30),
+        chatLabelAssignments: labelAssignObj,
         rawKeys: {},
       };
 
@@ -259,23 +397,142 @@ export class LocalStore {
     this.lidToPn.clear();
     this.pnToLid.clear();
     this.blockedJids.clear();
+    this.pinnedMessages.clear();
+    this.scheduledMessages.clear();
+    this.reminders.clear();
+    this.chatLabels = [];
+    this.chatLabelAssignments.clear();
     this.rawMessages.clear();
+    this.rawMediaOrder = [];
     this.avatarCache.clear();
     try {
       if (fs.existsSync(STATE_FILE)) fs.unlinkSync(STATE_FILE);
+      if (fs.existsSync(RAW_MEDIA_FILE)) fs.unlinkSync(RAW_MEDIA_FILE);
+      if (fs.existsSync(LOCK_FILE)) fs.unlinkSync(LOCK_FILE);
     } catch {
       // ignore
     }
+    this.clearMediaCache();
+  }
+
+  public getPinnedMessagesObject(): Record<string, PinnedMessageEntry[]> {
+    const out: Record<string, PinnedMessageEntry[]> = {};
+    const now = Date.now();
+    for (const [jid, list] of this.pinnedMessages) {
+      const valid = list.filter((p) => !p.expiresAt || p.expiresAt > now);
+      if (valid.length > 0) out[jid] = valid;
+    }
+    return out;
+  }
+
+  public getChatLabelAssignmentsObject(): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (const [jid, ids] of this.chatLabelAssignments) {
+      if (ids.length > 0) out[jid] = ids;
+    }
+    return out;
+  }
+
+  public getLockStatus(): { enabled: boolean } {
     try {
-      if (fs.existsSync(MEDIA_DIR)) {
-        for (const f of fs.readdirSync(MEDIA_DIR)) {
-          const fp = resolveSafeMediaPath(f);
-          if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+      if (!fs.existsSync(LOCK_FILE)) return { enabled: false };
+      const parsed = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8')) as {
+        hash?: string;
+        salt?: string;
+      };
+      return { enabled: Boolean(parsed?.hash && parsed?.salt) };
+    } catch {
+      return { enabled: false };
+    }
+  }
+
+  private hashPin(pin: string, saltHex: string): Buffer {
+    return crypto.scryptSync(pin, Buffer.from(saltHex, 'hex'), 32);
+  }
+
+  public setLockPin(pin: string, currentPin?: string): void {
+    const clean = pin.trim();
+    if (!/^\d{4,6}$/.test(clean)) {
+      throw new Error('Passcode must be 4 to 6 digits.');
+    }
+    if (this.getLockStatus().enabled && !this.verifyLockPin(currentPin || '')) {
+      throw new Error('Current passcode is incorrect.');
+    }
+    ensureDirs();
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const hashHex = this.hashPin(clean, saltHex).toString('hex');
+    const tmp = `${LOCK_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ salt: saltHex, hash: hashHex, updatedAt: Date.now() }), 'utf8');
+    fs.renameSync(tmp, LOCK_FILE);
+  }
+
+  public verifyLockPin(pin: string): boolean {
+    try {
+      if (!fs.existsSync(LOCK_FILE)) return true;
+      const parsed = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8')) as {
+        hash?: string;
+        salt?: string;
+      };
+      if (!parsed?.hash || !parsed?.salt) return true;
+      const expected = Buffer.from(parsed.hash, 'hex');
+      const actual = this.hashPin(pin.trim(), parsed.salt);
+      if (expected.length !== actual.length) return false;
+      return crypto.timingSafeEqual(expected, actual);
+    } catch {
+      return false;
+    }
+  }
+
+  public disableLockPin(currentPin: string): void {
+    if (this.getLockStatus().enabled && !this.verifyLockPin(currentPin)) {
+      throw new Error('Current passcode is incorrect.');
+    }
+    try {
+      if (fs.existsSync(LOCK_FILE)) fs.unlinkSync(LOCK_FILE);
+    } catch {
+      // ignore
+    }
+  }
+
+  public getMediaCacheStats(): { fileCount: number; totalBytes: number } {
+    ensureDirs();
+    let fileCount = 0;
+    let totalBytes = 0;
+    try {
+      for (const f of fs.readdirSync(MEDIA_DIR)) {
+        const fp = resolveSafeMediaPath(f);
+        if (!fp) continue;
+        const st = fs.statSync(fp);
+        if (st.isFile()) {
+          fileCount += 1;
+          totalBytes += st.size;
         }
       }
     } catch {
       // ignore
     }
+    return { fileCount, totalBytes };
+  }
+
+  public clearMediaCache(): { deletedFiles: number; freedBytes: number } {
+    ensureDirs();
+    let deletedFiles = 0;
+    let freedBytes = 0;
+    try {
+      for (const f of fs.readdirSync(MEDIA_DIR)) {
+        const fp = resolveSafeMediaPath(f);
+        if (!fp || !fs.existsSync(fp)) continue;
+        const st = fs.statSync(fp);
+        if (st.isFile()) {
+          freedBytes += st.size;
+          fs.unlinkSync(fp);
+          deletedFiles += 1;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return { deletedFiles, freedBytes };
   }
 
   public getSavedName(jid: string): string | undefined {
@@ -617,6 +874,7 @@ export class LocalStore {
     messagesByChat: Record<string, ChatMessage[]>;
     statuses?: StatusItem[];
     calls: CallLogItem[];
+    presence: Record<string, PresenceInfo>;
     serverTime: number;
   } {
     const serverTime = Date.now();
@@ -641,7 +899,14 @@ export class LocalStore {
         ? this.getSortedStatuses().slice(0, 120)
         : undefined;
     const calls = this.getSortedCalls().filter((c) => c.timestamp >= sinceTs - 120_000);
-    return { chats, messagesByChat, statuses, calls, serverTime };
+    return {
+      chats,
+      messagesByChat,
+      statuses,
+      calls,
+      presence: this.getPresenceObject(),
+      serverTime,
+    };
   }
 
   public getPresenceObject(): Record<string, PresenceInfo> {
@@ -669,12 +934,18 @@ export function extFromMime(mimetype?: string): string {
     'image/png': '.png',
     'image/webp': '.webp',
     'image/gif': '.gif',
+    'image/svg+xml': '.svg',
     'video/mp4': '.mp4',
+    'video/x-m4v': '.m4v',
+    'video/3gpp': '.3gp',
     'video/webm': '.webm',
     'video/quicktime': '.mov',
     'audio/ogg': '.ogg',
+    'audio/opus': '.opus',
+    'audio/aac': '.aac',
     'audio/mpeg': '.mp3',
     'audio/mp4': '.m4a',
+    'audio/x-m4a': '.m4a',
     'audio/webm': '.webm',
     'audio/wav': '.wav',
     'application/pdf': '.pdf',
@@ -731,14 +1002,24 @@ export function mimeFromExt(ext: string): string {
       return 'image/webp';
     case '.gif':
       return 'image/gif';
+    case '.svg':
+      return 'image/svg+xml';
     case '.mp4':
       return 'video/mp4';
+    case '.m4v':
+      return 'video/x-m4v';
+    case '.3gp':
+      return 'video/3gpp';
     case '.mov':
       return 'video/quicktime';
     case '.webm':
       return 'video/webm';
     case '.ogg':
-      return 'audio/ogg';
+    case '.oga':
+    case '.opus':
+      return 'audio/ogg; codecs=opus';
+    case '.aac':
+      return 'audio/aac';
     case '.mp3':
       return 'audio/mpeg';
     case '.m4a':

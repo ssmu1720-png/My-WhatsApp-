@@ -10,6 +10,7 @@ interface AvatarProps {
   isNewsletter?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
   lazyFetch?: boolean;
+  isOnline?: boolean;
   className?: string;
 }
 
@@ -27,6 +28,14 @@ const ICON_SIZES: Record<NonNullable<AvatarProps['size']>, number> = {
   md: 19,
   lg: 24,
   xl: 44,
+};
+
+const ONLINE_DOT_CLASSES: Record<NonNullable<AvatarProps['size']>, string> = {
+  xs: 'h-2 w-2 right-0 bottom-0 ring-[1.5px]',
+  sm: 'h-2.5 w-2.5 right-0 bottom-0 ring-2',
+  md: 'h-3 w-3 right-0.5 bottom-0.5 ring-2',
+  lg: 'h-3.5 w-3.5 right-0.5 bottom-0.5 ring-2',
+  xl: 'h-5 w-5 right-1.5 bottom-1.5 ring-[3px]',
 };
 
 const resolvedAvatarMemo = new Map<string, string | null>();
@@ -85,6 +94,7 @@ export const Avatar = memo(function Avatar({
   isNewsletter,
   size = 'md',
   lazyFetch = false,
+  isOnline = false,
   className = '',
 }: AvatarProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -145,28 +155,36 @@ export const Avatar = memo(function Avatar({
   const bg = avatarColorFor(jid || name);
 
   return (
-    <div
-      ref={containerRef}
-      className={`relative shrink-0 overflow-hidden rounded-full flex items-center justify-center font-semibold text-white select-none ${SIZE_CLASSES[size]} ${className}`}
-      style={{ backgroundColor: showImage ? undefined : bg }}
-      aria-hidden="true"
-    >
-      {showImage ? (
-        <img
-          src={fetchedUrl!}
-          alt={name}
-          loading="lazy"
-          decoding="async"
-          referrerPolicy="no-referrer"
-          className="h-full w-full object-cover"
-          onError={() => setBroken(true)}
+    <div ref={containerRef} className={`relative inline-flex shrink-0 ${className}`}>
+      <div
+        className={`overflow-hidden rounded-full flex items-center justify-center font-semibold text-white select-none ${SIZE_CLASSES[size]}`}
+        style={{ backgroundColor: showImage ? undefined : bg }}
+        aria-hidden="true"
+      >
+        {showImage ? (
+          <img
+            src={fetchedUrl!}
+            alt={name}
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            className="h-full w-full object-cover"
+            onError={() => setBroken(true)}
+          />
+        ) : isNewsletter ? (
+          <Radio size={ICON_SIZES[size]} strokeWidth={2} />
+        ) : isGroup ? (
+          <Users size={ICON_SIZES[size]} strokeWidth={2} />
+        ) : (
+          <span>{getInitials(name || jid)}</span>
+        )}
+      </div>
+      {isOnline && !isGroup && !isNewsletter && (
+        <span
+          className={`pointer-events-none absolute rounded-full bg-[#22c55e] ring-white dark:ring-[#111b21] shadow-sm ${ONLINE_DOT_CLASSES[size]}`}
+          title="Online"
+          aria-label="Online"
         />
-      ) : isNewsletter ? (
-        <Radio size={ICON_SIZES[size]} strokeWidth={2} />
-      ) : isGroup ? (
-        <Users size={ICON_SIZES[size]} strokeWidth={2} />
-      ) : (
-        <span>{getInitials(name || jid)}</span>
       )}
     </div>
   );

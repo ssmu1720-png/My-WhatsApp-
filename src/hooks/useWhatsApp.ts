@@ -1,33 +1,46 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CallLogItem,
+  ChatLabel,
   ChatMessage,
   ChatSummary,
   ConnectionSnapshot,
   ContactRecord,
   GroupDetails,
   InitialAppPayload,
+  LinkPreviewData,
   MeProfile,
+  PinnedMessageEntry,
   PresenceInfo,
   PrivacySettings,
+  ReminderItem,
+  ScheduledMessageItem,
   SearchMessageHit,
   ServerEvent,
   StatusItem,
 } from '../../shared/types.ts';
+import { playMessageTone, playSendClick, type MessageToneId } from '../lib/sounds.ts';
 
-async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options?.headers ?? {}),
-    },
-  });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+async function api<T>(path: string, options?: RequestInit, timeoutMs = 25000): Promise<T> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(path, {
+      ...options,
+      signal: options?.signal ?? controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options?.headers ?? {}),
+      },
+    });
+    const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return data;
 }
 
 const DEFAULT_CONNECTION: ConnectionSnapshot = {
@@ -48,28 +61,39 @@ function sortChats(list: ChatSummary[]): ChatSummary[] {
   });
 }
 
-function playIncomingChime(): void {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(660, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.08);
-    gain.gain.setValueAtTime(0.06, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.23);
-  } catch {
-    // ignore autoplay restriction
-  }
+export interface SoundPreferences {
+  messageTone: MessageToneId;
+  groupTone: MessageToneId;
+  volume: number;
+  sendSound: boolean;
+  inAppBanners: boolean;
 }
 
-export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null) {
+export interface IncomingBannerItem {
+  id: string;
+  chatJid: string;
+  senderName: string;
+  chatName: string;
+  text: string;
+  avatarUrl?: string;
+  isGroup: boolean;
+  timestamp: number;
+}
+
+const DEFAULT_SOUND_PREFS: SoundPreferences = {
+  messageTone: 'chime',
+  groupTone: 'pop',
+  volume: 70,
+  sendSound: true,
+  inAppBanners: true,
+};
+
+export function useWhatsApp(
+  soundEnabled: boolean,
+  activeChatJid: string | null,
+  desktopNotifications = false,
+  soundPrefs: SoundPreferences = DEFAULT_SOUND_PREFS
+) {
   const [hydrated, setHydrated] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [connection, setConnection] = useState<ConnectionSnapshot>(DEFAULT_CONNECTION);
@@ -80,19 +104,40 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
   const [statuses, setStatuses] = useState<StatusItem[]>([]);
   const [calls, setCalls] = useState<CallLogItem[]>([]);
   const [blockedJids, setBlockedJids] = useState<string[]>([]);
+  const [pinnedMessages, setPinnedMessages] = useState<Record<string, PinnedMessageEntry[]>>({});
+  const [scheduledMessages, setScheduledMessages] = useState<ScheduledMessageItem[]>([]);
+  const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [chatLabels, setChatLabels] = useState<ChatLabel[]>([]);
+  const [chatLabelAssignments, setChatLabelAssignments] = useState<Record<string, string[]>>({});
+  const [incomingBanner, setIncomingBanner] = useState<IncomingBannerItem | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'error' } | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
+  const bannerTimerRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const retryRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const soundEnabledRef = useRef(soundEnabled);
+  const soundPrefsRef = useRef(soundPrefs);
+  const desktopNotificationsRef = useRef(desktopNotifications);
   const activeChatJidRef = useRef(activeChatJid);
+  const chatsMapRef = useRef<Record<string, ChatSummary>>({});
   const hydratedRef = useRef(false);
   const lastSyncRef = useRef<number>(Date.now());
 
   soundEnabledRef.current = soundEnabled;
+  soundPrefsRef.current = soundPrefs;
+  desktopNotificationsRef.current = desktopNotifications;
   activeChatJidRef.current = activeChatJid;
+  chatsMapRef.current = chatsMap;
+
+  const dismissBanner = useCallback(() => {
+    setIncomingBanner(null);
+    if (bannerTimerRef.current) {
+      window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+  }, []);
 
   const showToast = useCallback((text: string, tone: 'ok' | 'error' = 'ok') => {
     setToast({ text, tone });
@@ -105,12 +150,18 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
     const nextChats: Record<string, ChatSummary> = {};
     for (const ch of payload.chats) nextChats[ch.jid] = ch;
     setChatsMap(nextChats);
+    chatsMapRef.current = nextChats;
     setContacts(payload.contacts || {});
     setMessagesByChat(payload.messagesByChat || {});
     setPresence(payload.presence || {});
     setStatuses(payload.statuses || []);
     setCalls(payload.calls || []);
     setBlockedJids(payload.blockedJids || []);
+    setPinnedMessages(payload.pinnedMessages || {});
+    setScheduledMessages(payload.scheduledMessages || []);
+    setReminders(payload.reminders || []);
+    setChatLabels(payload.chatLabels || []);
+    setChatLabelAssignments(payload.chatLabelAssignments || {});
     hydratedRef.current = true;
     setHydrated(true);
   }, []);
@@ -200,18 +251,39 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
           });
 
           if (hydratedRef.current && gotFreshIncoming && newestIncoming) {
+            const nm = newestIncoming as ChatMessage;
+            const chat = chatsMapRef.current[chatJid];
+            const isMuted = Boolean(chat && (chat.mutedUntil === -1 || chat.mutedUntil > Date.now()));
             const isActiveVisible =
               activeChatJidRef.current === chatJid && document.visibilityState === 'visible';
-            if (!isActiveVisible) {
-              if (soundEnabledRef.current) playIncomingChime();
+            if (!isActiveVisible && !isMuted) {
+              const sp = soundPrefsRef.current;
+              const isGroup = chatJid.endsWith('@g.us');
+              if (soundEnabledRef.current) {
+                playMessageTone(isGroup ? sp.groupTone : sp.messageTone, sp.volume);
+              }
+              if (sp.inAppBanners && document.visibilityState === 'visible') {
+                setIncomingBanner({
+                  id: nm.id,
+                  chatJid,
+                  senderName: nm.senderName || chat?.name || 'New message',
+                  chatName: chat?.name || nm.senderName || 'WhatsApp Chat',
+                  text: nm.text || (nm.kind === 'audio' ? 'Voice message' : `[${nm.kind}]`),
+                  avatarUrl: chat?.avatarUrl,
+                  isGroup,
+                  timestamp: nm.timestamp,
+                });
+                if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
+                bannerTimerRef.current = window.setTimeout(() => setIncomingBanner(null), 5500);
+              }
               if (
+                desktopNotificationsRef.current &&
                 typeof Notification !== 'undefined' &&
                 Notification.permission === 'granted' &&
                 document.visibilityState !== 'visible'
               ) {
-                const nm = newestIncoming as ChatMessage;
                 try {
-                  new Notification(nm.senderName || 'New WhatsApp message', {
+                  new Notification(chat?.name || nm.senderName || 'New WhatsApp message', {
                     body: nm.text || nm.kind,
                   });
                 } catch {
@@ -285,6 +357,36 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
         case 'blocklist:update':
           setBlockedJids(event.payload);
           break;
+        case 'pin:update':
+          setPinnedMessages((prev) => {
+            const next = { ...prev };
+            if (event.payload.pins.length > 0) next[event.payload.chatJid] = event.payload.pins;
+            else delete next[event.payload.chatJid];
+            return next;
+          });
+          break;
+        case 'scheduled:upsert':
+          setScheduledMessages((prev) => {
+            const rest = prev.filter((x) => x.id !== event.payload.id);
+            return [...rest, event.payload].sort((a, b) => a.scheduledFor - b.scheduledFor);
+          });
+          break;
+        case 'scheduled:delete':
+          setScheduledMessages((prev) => prev.filter((x) => x.id !== event.payload));
+          break;
+        case 'reminder:upsert':
+          setReminders((prev) => {
+            const rest = prev.filter((x) => x.id !== event.payload.id);
+            return [...rest, event.payload].sort((a, b) => a.remindAt - b.remindAt);
+          });
+          break;
+        case 'reminder:delete':
+          setReminders((prev) => prev.filter((x) => x.id !== event.payload));
+          break;
+        case 'labels:update':
+          setChatLabels(event.payload.labels);
+          setChatLabelAssignments(event.payload.assignments);
+          break;
       }
     },
     [applyInit]
@@ -319,6 +421,7 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
             messagesByChat: Record<string, ChatMessage[]>;
             statuses?: StatusItem[];
             calls?: CallLogItem[];
+            presence?: Record<string, PresenceInfo>;
             blockedJids: string[];
             serverTime: number;
           }>(`/api/sync?since=${encodeURIComponent(lastSyncRef.current)}`)
@@ -332,6 +435,9 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
               }
               for (const [jid, msgs] of Object.entries(delta.messagesByChat || {})) {
                 handleEvent({ type: 'messages:upsert', payload: { chatJid: jid, messages: msgs } });
+              }
+              if (delta.presence && typeof delta.presence === 'object') {
+                setPresence((prev) => ({ ...prev, ...delta.presence }));
               }
               if (Array.isArray(delta.statuses)) {
                 setStatuses(delta.statuses);
@@ -391,6 +497,7 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
       if (pingInterval) window.clearInterval(pingInterval);
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
       wsRef.current?.close();
     };
   }, [applyInit, handleEvent]);
@@ -406,6 +513,7 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
         messagesByChat: Record<string, ChatMessage[]>;
         statuses?: StatusItem[];
         calls?: CallLogItem[];
+        presence?: Record<string, PresenceInfo>;
         blockedJids: string[];
         serverTime: number;
       }>(`/api/sync?since=${encodeURIComponent(lastSyncRef.current)}`)
@@ -433,6 +541,9 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
           }
           for (const [jid, msgs] of Object.entries(delta.messagesByChat || {})) {
             handleEvent({ type: 'messages:upsert', payload: { chatJid: jid, messages: msgs } });
+          }
+          if (delta.presence && typeof delta.presence === 'object') {
+            setPresence((prev) => ({ ...prev, ...delta.presence }));
           }
           if (Array.isArray(delta.statuses)) {
             setStatuses(delta.statuses);
@@ -470,6 +581,12 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
         .reduce((acc, c) => acc + c.unreadCount, 0),
     [chats]
   );
+
+  // Sync browser tab title with live unread badge count
+  useEffect(() => {
+    const base = 'ChatDesk — WhatsApp Web Client';
+    document.title = unreadTotal > 0 ? `(${unreadTotal}) ${base}` : base;
+  }, [unreadTotal]);
 
   const actions = useMemo(
     () => ({
@@ -562,6 +679,9 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
               },
             };
           });
+          if (soundEnabledRef.current && soundPrefsRef.current.sendSound) {
+            playSendClick(soundPrefsRef.current.volume);
+          }
           return sent;
         } catch (err) {
           setMessagesByChat((prev) => ({
@@ -747,6 +867,13 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
           body: JSON.stringify({ chatJid, state }),
         }).catch(() => {});
       },
+      subscribePresenceBatch: async (jids: string[]) => {
+        if (jids.length === 0) return;
+        await api('/api/presence/batch-subscribe', {
+          method: 'POST',
+          body: JSON.stringify({ jids }),
+        }).catch(() => {});
+      },
       checkNumberAndStartChat: async (phone: string) => {
         return api<{ exists: boolean; chat: ChatSummary | null; phone: string }>('/api/chats/check', {
           method: 'POST',
@@ -913,6 +1040,115 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
         showToast('Profile photo removed.');
         return me;
       },
+      pinMessage: async (chatJid: string, messageId: string, unpin = false, durationSec = 604800) => {
+        const res = await api<{ ok: boolean; pins: PinnedMessageEntry[] }>('/api/messages/pin', {
+          method: 'POST',
+          body: JSON.stringify({ chatJid, messageId, unpin, durationSec }),
+        });
+        showToast(unpin ? 'Message unpinned.' : 'Message pinned.');
+        return res.pins;
+      },
+      scheduleMessage: async (chatJid: string, text: string, scheduledFor: number) => {
+        const item = await api<ScheduledMessageItem>('/api/scheduled', {
+          method: 'POST',
+          body: JSON.stringify({ chatJid, text, scheduledFor }),
+        });
+        showToast('Message scheduled.');
+        return item;
+      },
+      cancelScheduledMessage: async (id: string) => {
+        await api(`/api/scheduled/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showToast('Scheduled message cancelled.');
+      },
+      addReminder: async (chatJid: string, messageId: string, text: string, remindAt: number) => {
+        const item = await api<ReminderItem>('/api/reminders', {
+          method: 'POST',
+          body: JSON.stringify({ chatJid, messageId, text, remindAt }),
+        });
+        showToast('Reminder set.');
+        return item;
+      },
+      completeReminder: async (id: string, done = true) => {
+        return api<ReminderItem>(`/api/reminders/${encodeURIComponent(id)}/done`, {
+          method: 'POST',
+          body: JSON.stringify({ done }),
+        });
+      },
+      deleteReminder: async (id: string) => {
+        await api(`/api/reminders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showToast('Reminder removed.');
+      },
+      createLabel: async (name: string, color: string) => {
+        const lbl = await api<ChatLabel>('/api/labels', {
+          method: 'POST',
+          body: JSON.stringify({ name, color }),
+        });
+        showToast(`Created folder "${lbl.name}".`);
+        return lbl;
+      },
+      deleteLabel: async (id: string) => {
+        await api(`/api/labels/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showToast('Folder removed.');
+      },
+      setChatLabels: async (chatJid: string, labelIds: string[]) => {
+        const res = await api<{ ok: boolean; labelIds: string[] }>(
+          `/api/chats/${encodeURIComponent(chatJid)}/labels`,
+          { method: 'POST', body: JSON.stringify({ labelIds }) }
+        );
+        return res.labelIds;
+      },
+      fetchLinkPreview: async (url: string) => {
+        return api<LinkPreviewData>(`/api/link-preview?url=${encodeURIComponent(url)}`, undefined, 8000);
+      },
+      summarizeChat: async (chatJid: string) => {
+        return api<{ summary: string; keyPoints: string[]; actionItems: string[] }>(
+          '/api/ai/summarize',
+          { method: 'POST', body: JSON.stringify({ chatJid }) },
+          40000
+        );
+      },
+      getSmartReplies: async (chatJid: string) => {
+        return api<{ replies: string[] }>(
+          '/api/ai/smart-replies',
+          { method: 'POST', body: JSON.stringify({ chatJid }) },
+          20000
+        );
+      },
+      translateMessage: async (text: string, targetLanguage: string) => {
+        return api<{ translated: string }>(
+          '/api/ai/translate',
+          { method: 'POST', body: JSON.stringify({ text, targetLanguage }) },
+          20000
+        );
+      },
+      transcribeVoiceNote: async (messageId: string, chatJid: string) => {
+        return api<{ transcript: string }>(
+          '/api/ai/transcribe',
+          { method: 'POST', body: JSON.stringify({ messageId, chatJid }) },
+          45000
+        );
+      },
+      getLockStatus: async () => {
+        return api<{ enabled: boolean }>('/api/lock/status');
+      },
+      setLockPin: async (pin: string, currentPin?: string) => {
+        return api<{ ok: boolean; enabled: boolean }>('/api/lock/set', {
+          method: 'POST',
+          body: JSON.stringify({ pin, currentPin }),
+        });
+      },
+      verifyLockPin: async (pin: string) => {
+        return api<{ ok: boolean }>('/api/lock/verify', {
+          method: 'POST',
+          body: JSON.stringify({ pin }),
+        });
+      },
+      disableLockPin: async (currentPin: string) => {
+        return api<{ ok: boolean; enabled: boolean }>('/api/lock/disable', {
+          method: 'POST',
+          body: JSON.stringify({ currentPin }),
+        });
+      },
     }),
     [showToast, handleEvent]
   );
@@ -929,6 +1165,13 @@ export function useWhatsApp(soundEnabled: boolean, activeChatJid: string | null)
     statuses,
     calls,
     blockedJids,
+    pinnedMessages,
+    scheduledMessages,
+    reminders,
+    chatLabels,
+    chatLabelAssignments,
+    incomingBanner,
+    dismissBanner,
     unreadTotal,
     toast,
     showToast,

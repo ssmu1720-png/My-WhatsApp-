@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Loader2, Lock, MessageSquare, MessageSquarePlus, Users } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2, Lock, MessageSquare, MessageSquarePlus, Users, X } from 'lucide-react';
 import type { ChatMessage, StatusItem } from '../shared/types.ts';
 import { useWhatsApp } from './hooks/useWhatsApp.ts';
+import { clearDraft, loadDrafts, saveDraft, type DraftMap } from './lib/drafts.ts';
 import {
   applyAppearanceVars,
   loadAppearance,
@@ -9,6 +10,14 @@ import {
   type AppAppearance,
 } from './lib/theme.ts';
 import { isSafeUrl, resolveContactName } from './lib/format.ts';
+import { Avatar } from './components/Avatar.tsx';
+import { AppLockScreen, PinSetupModal } from './components/AppLockModal.tsx';
+import {
+  LabelsModal,
+  RemindersModal,
+  ScheduleMessageModal,
+  SummaryModal,
+} from './components/ExtraModals.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { NavRail, type NavTab } from './components/NavRail.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
@@ -125,6 +134,42 @@ export default function App() {
   const [dismissedCallIds, setDismissedCallIds] = useState<Set<string>>(() => new Set());
   const [viewingAuthorJid, setViewingAuthorJid] = useState<string | null>(null);
   const [lightboxMsg, setLightboxMsg] = useState<ChatMessage | null>(null);
+  const [drafts, setDrafts] = useState<DraftMap>(() => loadDrafts());
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleInitialText, setScheduleInitialText] = useState('');
+  const [remindersOpen, setRemindersOpen] = useState(false);
+  const [labelsOpen, setLabelsOpen] = useState(false);
+  const [pinSetupOpen, setPinSetupOpen] = useState(false);
+  const [appLockEnabled, setAppLockEnabled] = useState(false);
+  const [appLocked, setAppLocked] = useState(false);
+  const [lockedChatsUnlocked, setLockedChatsUnlocked] = useState(false);
+  const [pinPrompt, setPinPrompt] = useState<
+    null | { kind: 'lockedFilter' } | { kind: 'openChat'; jid: string; msgId?: string }
+  >(null);
+  const pinResolveRef = useRef<((ok: boolean) => void) | null>(null);
+  const [summaryState, setSummaryState] = useState<{
+    open: boolean;
+    loading: boolean;
+    error: string | null;
+    data: { summary: string; keyPoints: string[]; actionItems: string[] } | null;
+  }>({ open: false, loading: false, error: null, data: null });
+
+  const soundPrefs = useMemo(
+    () => ({
+      messageTone: appearance.messageTone,
+      groupTone: appearance.groupTone,
+      volume: appearance.soundVolume,
+      sendSound: appearance.sendSound,
+      inAppBanners: appearance.inAppBanners,
+    }),
+    [
+      appearance.messageTone,
+      appearance.groupTone,
+      appearance.soundVolume,
+      appearance.sendSound,
+      appearance.inAppBanners,
+    ]
+  );
 
   const {
     hydrated,
@@ -137,11 +182,18 @@ export default function App() {
     statuses,
     calls,
     blockedJids,
+    pinnedMessages,
+    scheduledMessages,
+    reminders,
+    chatLabels,
+    chatLabelAssignments,
+    incomingBanner,
+    dismissBanner,
     unreadTotal,
     toast,
     showToast,
     actions,
-  } = useWhatsApp(soundEnabled, activeChatJid);
+  } = useWhatsApp(soundEnabled, activeChatJid, appearance.desktopNotifications, soundPrefs);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -180,6 +232,63 @@ export default function App() {
       setAllowCachedView(false);
     }
   }, [connection.status]);
+
+  // Fetch app lock status once hydrated
+  useEffect(() => {
+    if (!hydrated) return;
+    let active = true;
+    void actions
+      .getLockStatus()
+      .then((res) => {
+        if (!active) return;
+        setAppLockEnabled(res.enabled);
+        if (res.enabled) setAppLocked(true);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [hydrated, actions]);
+
+  // Idle auto-lock timer
+  useEffect(() => {
+    if (!appLockEnabled || appLocked || !appearance.autoLockMinutes) return;
+    const ms = appearance.autoLockMinutes * 60 * 1000;
+    let timer = window.setTimeout(() => {
+      setAppLocked(true);
+      setLockedChatsUnlocked(false);
+    }, ms);
+    const reset = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        setAppLocked(true);
+        setLockedChatsUnlocked(false);
+      }, ms);
+    };
+    const events = ['mousemove', 'keydown', 'click', 'touchstart'] as const;
+    events.forEach((ev) => window.addEventListener(ev, reset, { passive: true }));
+    return () => {
+      window.clearTimeout(timer);
+      events.forEach((ev) => window.removeEventListener(ev, reset));
+    };
+  }, [appLockEnabled, appLocked, appearance.autoLockMinutes]);
+
+  // Keep presence subscriptions fresh for recent 1-on-1 chats so online badges stay live
+  useEffect(() => {
+    if (connection.status !== 'open' || chats.length === 0) return;
+    const directJids = chats
+      .filter((c) => !c.isGroup && !c.isNewsletter && !c.isBroadcast)
+      .slice(0, 20)
+      .map((c) => c.jid);
+    if (directJids.length === 0) return;
+    void actions.subscribePresenceBatch(directJids);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void actions.subscribePresenceBatch(directJids);
+      }
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [connection.status, chats.length, actions]);
 
   // Always prioritize saved phone-book contact names live across chats, statuses, and calls
   const displayChats = useMemo(
@@ -251,18 +360,102 @@ export default function App() {
     return list;
   }, [chats, messagesByChat]);
 
+  const openChatImmediate = useCallback(
+    (jid: string, targetMsgId?: string) => {
+      const existingUnread = chatsMap[jid]?.unreadCount ?? 0;
+      setUnreadDividerByChat((prev) => ({
+        ...prev,
+        [jid]: existingUnread > 0 ? existingUnread : 0,
+      }));
+      setActiveChatJid(jid);
+      setFocusMessageId(targetMsgId ?? null);
+      setInfoOpen(false);
+      void actions.loadChatMessages(jid).catch(() => {});
+      void actions.markRead(jid).catch(() => {});
+    },
+    [chatsMap, actions]
+  );
+
   const handleSelectChat = (jid: string, targetMsgId?: string) => {
-    const existingUnread = chatsMap[jid]?.unreadCount ?? 0;
-    setUnreadDividerByChat((prev) => ({
-      ...prev,
-      [jid]: existingUnread > 0 ? existingUnread : 0,
-    }));
-    setActiveChatJid(jid);
-    setFocusMessageId(targetMsgId ?? null);
-    setInfoOpen(false);
-    void actions.loadChatMessages(jid).catch(() => {});
-    void actions.markRead(jid).catch(() => {});
+    if (appLockEnabled && !lockedChatsUnlocked && appearance.lockedChatJids.includes(jid)) {
+      setPinPrompt({ kind: 'openChat', jid, msgId: targetMsgId });
+      return;
+    }
+    openChatImmediate(jid, targetMsgId);
   };
+
+  const handleDraftChange = useCallback((chatJid: string, text: string) => {
+    setDrafts(() => (text.trim() ? saveDraft(chatJid, text) : clearDraft(chatJid)));
+  }, []);
+
+  const handleUnlockLockedFilter = useCallback(() => {
+    if (!appLockEnabled || lockedChatsUnlocked) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      pinResolveRef.current = resolve;
+      setPinPrompt({ kind: 'lockedFilter' });
+    });
+  }, [appLockEnabled, lockedChatsUnlocked]);
+
+  const handleToggleLockChat = useCallback(
+    (jid: string) => {
+      if (!appLockEnabled) {
+        setPinSetupOpen(true);
+        showToast('Set an App Lock PIN first to lock chats.');
+        return;
+      }
+      const isLocked = appearance.lockedChatJids.includes(jid);
+      const next = isLocked
+        ? appearance.lockedChatJids.filter((x) => x !== jid)
+        : [...appearance.lockedChatJids, jid];
+      updateAppearance({ lockedChatJids: next });
+      showToast(isLocked ? 'Chat unlocked.' : 'Chat moved to Locked Chats.');
+      if (!isLocked && activeChatJid === jid) {
+        setActiveChatJid(null);
+        setInfoOpen(false);
+      }
+    },
+    [appLockEnabled, appearance.lockedChatJids, activeChatJid, showToast]
+  );
+
+  const handleOpenSummary = useCallback(async () => {
+    if (!activeChatJid) return;
+    setSummaryState({ open: true, loading: true, error: null, data: null });
+    try {
+      const data = await actions.summarizeChat(activeChatJid);
+      setSummaryState({ open: true, loading: false, error: null, data });
+    } catch (err) {
+      setSummaryState({
+        open: true,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Could not summarize chat.',
+        data: null,
+      });
+    }
+  }, [activeChatJid, actions]);
+
+  const handleGetSmartReplies = useCallback(
+    async (chatJid: string) => {
+      const res = await actions.getSmartReplies(chatJid);
+      return res.replies;
+    },
+    [actions]
+  );
+
+  const handleTranslateMessage = useCallback(
+    async (text: string, lang: string) => {
+      const res = await actions.translateMessage(text, lang);
+      return res.translated;
+    },
+    [actions]
+  );
+
+  const handleTranscribeVoiceNote = useCallback(
+    async (msgId: string, chatJid: string) => {
+      const res = await actions.transcribeVoiceNote(msgId, chatJid);
+      return res.transcript;
+    },
+    [actions]
+  );
 
   // Grouped status authors for story viewer navigation
   const statusAuthorGroups = useMemo(() => {
@@ -411,8 +604,12 @@ export default function App() {
                 isVideo,
               })
             }
-            onRenameContact={actions.renameContact}
-            onSyncNames={actions.syncSavedNames}
+            onRenameContact={async (jid, name) => {
+              await actions.renameContact(jid, name);
+            }}
+            onSyncNames={async () => {
+              await actions.syncSavedNames();
+            }}
             onOpenNewChat={() => setNewChatOpen(true)}
           />
         ) : (
@@ -450,7 +647,6 @@ export default function App() {
             onOpenPostStatus={(tab) => setPostStatusTab(tab ?? 'media')}
             onViewStatus={(st) => {
               setViewingAuthorJid(st.fromMe ? '__me__' : st.authorJid);
-              if (!st.viewed) void actions.markStatusViewed(st.id);
             }}
             onOpenProfile={() => setProfileOpen(true)}
             onOpenLinking={() => setShowLinkingOverride(true)}
@@ -478,7 +674,28 @@ export default function App() {
             }
             onOpenBroadcast={() => setBroadcastOpen(true)}
             onOpenQuickReplies={() => setQuickRepliesOpen(true)}
-            onSyncSavedNames={actions.syncSavedNames}
+            onSyncSavedNames={async () => {
+              await actions.syncSavedNames();
+            }}
+            drafts={drafts}
+            labels={chatLabels}
+            labelAssignments={chatLabelAssignments}
+            lockedChatJids={appearance.lockedChatJids}
+            appLockEnabled={appLockEnabled}
+            scheduledCount={scheduledMessages.filter((s) => s.status === 'pending').length}
+            reminderCount={reminders.filter((r) => !r.done).length}
+            onOpenLabels={() => setLabelsOpen(true)}
+            onOpenAppLock={() => setPinSetupOpen(true)}
+            onLockNow={() => {
+              setAppLocked(true);
+              setLockedChatsUnlocked(false);
+            }}
+            onOpenScheduled={() => {
+              setScheduleInitialText('');
+              setScheduleOpen(true);
+            }}
+            onOpenReminders={() => setRemindersOpen(true)}
+            onUnlockLockedFilter={handleUnlockLockedFilter}
           />
         )}
       </div>
@@ -534,6 +751,29 @@ export default function App() {
                 onVotePoll={actions.votePoll}
                 onSendPresence={actions.sendPresence}
                 onError={(msg) => showToast(msg, 'error')}
+                pinnedEntries={pinnedMessages[activeChat.jid] ?? []}
+                onPinMessage={async (msgId, unpin) => {
+                  await actions.pinMessage(activeChat.jid, msgId, unpin);
+                }}
+                onRemindMessage={(msg) => {
+                  void actions.addReminder(
+                    activeChat.jid,
+                    msg.id,
+                    msg.text || `[${msg.kind}]`,
+                    Date.now() + 60 * 60 * 1000
+                  );
+                }}
+                onOpenSchedule={(draftText) => {
+                  setScheduleInitialText(draftText);
+                  setScheduleOpen(true);
+                }}
+                onSummarizeChat={() => void handleOpenSummary()}
+                onGetSmartReplies={handleGetSmartReplies}
+                onFetchLinkPreview={actions.fetchLinkPreview}
+                onTranslateMessage={handleTranslateMessage}
+                onTranscribeVoiceNote={handleTranscribeVoiceNote}
+                draftText={drafts[activeChat.jid] ?? ''}
+                onDraftChange={handleDraftChange}
               />
             </div>
 
@@ -543,6 +783,7 @@ export default function App() {
                   chat={activeChat}
                   messages={activeMessages}
                   contacts={contactsList}
+                  presence={presence[activeChat.jid]}
                   onClose={() => setInfoOpen(false)}
                   onFetchGroupDetails={actions.getGroupDetails}
                   onUpdateGroupSubject={actions.updateGroupSubject}
@@ -565,8 +806,17 @@ export default function App() {
                     setActiveChatJid(null);
                     setInfoOpen(false);
                   }}
-                  onRenameContact={actions.renameContact}
+                  onRenameContact={async (jid, name) => {
+                    await actions.renameContact(jid, name);
+                  }}
                   onOpenMedia={(msg) => setLightboxMsg(msg)}
+                  chatLabels={chatLabels}
+                  assignedLabelIds={chatLabelAssignments[activeChat.jid] ?? []}
+                  onSetChatLabels={async (labelIds) => {
+                    await actions.setChatLabels(activeChat.jid, labelIds);
+                  }}
+                  isChatLocked={appearance.lockedChatJids.includes(activeChat.jid)}
+                  onToggleLockChat={() => handleToggleLockChat(activeChat.jid)}
                 />
               </div>
             )}
@@ -768,6 +1018,10 @@ export default function App() {
       {activeAuthorGroup && (
         <StatusViewer
           items={activeAuthorGroup.items}
+          initialIndex={Math.max(
+            0,
+            activeAuthorGroup.items.findIndex((s) => !s.fromMe && !s.viewed)
+          )}
           onClose={() => setViewingAuthorJid(null)}
           onViewed={(id) => {
             void actions.markStatusViewed(id).catch(() => {});
@@ -781,6 +1035,7 @@ export default function App() {
           onDelete={async (id) => {
             await actions.deleteStatus(id);
           }}
+          onAddStatus={(tab) => setPostStatusTab(tab ?? 'media')}
           onNextAuthor={
             activeAuthorIndex + 1 < statusAuthorGroups.length
               ? () => setViewingAuthorJid(statusAuthorGroups[activeAuthorIndex + 1].key)
@@ -797,6 +1052,10 @@ export default function App() {
       {lightboxMsg && (
         <MediaLightbox
           message={lightboxMsg}
+          mediaList={activeMessages.filter(
+            (m) => m.kind === 'image' || m.kind === 'video' || m.kind === 'sticker'
+          )}
+          onSelectMessage={(m) => setLightboxMsg(m)}
           onClose={() => setLightboxMsg(null)}
           onForward={(msg) => setForwardMsgIds([msg.id])}
         />
@@ -837,6 +1096,20 @@ export default function App() {
       {incomingCallOffer && !activeCall && (
         <IncomingCallBanner
           call={incomingCallOffer}
+          ringtone={appearance.ringtone}
+          volume={appearance.soundVolume}
+          soundEnabled={soundEnabled}
+          onAnswer={() => {
+            const roomId = makeCallRoomId();
+            setDismissedCallIds((prev) => new Set(prev).add(incomingCallOffer.id));
+            setActiveCall({
+              roomId,
+              jid: incomingCallOffer.chatJid,
+              name: incomingCallOffer.callerName,
+              avatarUrl: displayChatsMap[incomingCallOffer.chatJid]?.avatarUrl,
+              isVideo: incomingCallOffer.isVideo,
+            });
+          }}
           onDecline={async () => {
             setDismissedCallIds((prev) => new Set(prev).add(incomingCallOffer.id));
             await actions.rejectCall(incomingCallOffer.id, incomingCallOffer.chatJid);
@@ -847,6 +1120,154 @@ export default function App() {
           }}
           onDismiss={() => {
             setDismissedCallIds((prev) => new Set(prev).add(incomingCallOffer.id));
+          }}
+        />
+      )}
+
+      {/* Floating Mute-Aware In-App Notification Banner */}
+      {incomingBanner && !appLocked && !activeCall && (
+        <div className="fixed right-4 top-4 z-50 flex w-[92vw] max-w-sm items-center gap-3 rounded-2xl border border-[#e9edef] dark:border-white/15 bg-white/95 dark:bg-[#111b21]/95 p-3 shadow-2xl backdrop-blur-xl">
+          <Avatar
+            jid={incomingBanner.chatJid}
+            name={incomingBanner.chatName}
+            url={incomingBanner.avatarUrl}
+            isGroup={incomingBanner.isGroup}
+            size="sm"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              dismissBanner();
+              handleSelectChat(incomingBanner.chatJid);
+            }}
+            className="min-w-0 flex-1 text-left"
+          >
+            <p className="truncate text-xs font-bold text-[#111b21] dark:text-white">
+              {incomingBanner.chatName}
+            </p>
+            <p className="mt-0.5 truncate text-xs text-[#54656f] dark:text-[#aebac1]">
+              {incomingBanner.isGroup ? `${incomingBanner.senderName}: ` : ''}
+              {incomingBanner.text}
+            </p>
+          </button>
+          <button
+            type="button"
+            onClick={dismissBanner}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#8696a0] hover:bg-black/5 dark:hover:bg-white/10"
+            aria-label="Dismiss notification"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
+      {scheduleOpen && (
+        <ScheduleMessageModal
+          chat={activeChat}
+          initialText={scheduleInitialText}
+          scheduledItems={scheduledMessages}
+          chatsMap={displayChatsMap}
+          onSchedule={async (chatJid, text, scheduledFor) => {
+            await actions.scheduleMessage(chatJid, text, scheduledFor);
+          }}
+          onCancelItem={actions.cancelScheduledMessage}
+          onClose={() => setScheduleOpen(false)}
+        />
+      )}
+
+      {remindersOpen && (
+        <RemindersModal
+          reminders={reminders}
+          chatsMap={displayChatsMap}
+          onToggleDone={async (id, done) => {
+            await actions.completeReminder(id, done);
+          }}
+          onDelete={actions.deleteReminder}
+          onJumpToMessage={(jid, msgId) => handleSelectChat(jid, msgId)}
+          onClose={() => setRemindersOpen(false)}
+        />
+      )}
+
+      {labelsOpen && (
+        <LabelsModal
+          labels={chatLabels}
+          onCreate={async (name, color) => {
+            await actions.createLabel(name, color);
+          }}
+          onDelete={actions.deleteLabel}
+          onClose={() => setLabelsOpen(false)}
+        />
+      )}
+
+      {summaryState.open && activeChat && (
+        <SummaryModal
+          chatName={activeChat.name}
+          loading={summaryState.loading}
+          error={summaryState.error}
+          data={summaryState.data}
+          onClose={() => setSummaryState({ open: false, loading: false, error: null, data: null })}
+        />
+      )}
+
+      {pinSetupOpen && (
+        <PinSetupModal
+          enabled={appLockEnabled}
+          autoLockMinutes={appearance.autoLockMinutes}
+          onChangeAutoLock={(mins) => updateAppearance({ autoLockMinutes: mins })}
+          onSetPin={async (pin, currentPin) => {
+            await actions.setLockPin(pin, currentPin);
+            setAppLockEnabled(true);
+            setAppLocked(false);
+            showToast('App Lock passcode saved.');
+          }}
+          onDisablePin={async (currentPin) => {
+            await actions.disableLockPin(currentPin);
+            setAppLockEnabled(false);
+            setAppLocked(false);
+            setLockedChatsUnlocked(true);
+            showToast('App Lock turned off.');
+          }}
+          onLockNow={() => {
+            setAppLocked(true);
+            setLockedChatsUnlocked(false);
+          }}
+          onClose={() => setPinSetupOpen(false)}
+        />
+      )}
+
+      {pinPrompt && !appLocked && (
+        <AppLockScreen
+          title={pinPrompt.kind === 'lockedFilter' ? 'Locked Chats' : 'Chat is locked'}
+          subtitle="Enter your passcode to view locked conversations"
+          onVerify={async (pin) => {
+            await actions.verifyLockPin(pin);
+            setLockedChatsUnlocked(true);
+            const pending = pinPrompt;
+            setPinPrompt(null);
+            if (pending.kind === 'lockedFilter') {
+              pinResolveRef.current?.(true);
+              pinResolveRef.current = null;
+            } else {
+              openChatImmediate(pending.jid, pending.msgId);
+            }
+            return true;
+          }}
+          onCancel={() => {
+            if (pinPrompt.kind === 'lockedFilter') {
+              pinResolveRef.current?.(false);
+              pinResolveRef.current = null;
+            }
+            setPinPrompt(null);
+          }}
+        />
+      )}
+
+      {appLocked && (
+        <AppLockScreen
+          onVerify={async (pin) => {
+            await actions.verifyLockPin(pin);
+            setAppLocked(false);
+            return true;
           }}
         />
       )}

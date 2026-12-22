@@ -2,9 +2,12 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent 
 import {
   Camera,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Forward,
+  ImageOff,
   ImagePlus,
   Loader2,
   MapPin,
@@ -20,6 +23,8 @@ import {
   Volume2,
   VolumeX,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -30,7 +35,14 @@ import type {
   SearchMessageHit,
   StatusItem,
 } from '../../shared/types.ts';
-import { fileToBase64, formatChatListTime, formatDuration, formatTime, isSafeUrl } from '../lib/format.ts';
+import {
+  downloadMediaUrl,
+  fileToBase64,
+  formatChatListTime,
+  formatDuration,
+  formatTime,
+  isSafeUrl,
+} from '../lib/format.ts';
 import {
   THEME_PRESETS,
   WALLPAPER_PRESETS,
@@ -1299,27 +1311,81 @@ export function StatusViewer({ item, onClose }: { item: StatusItem; onClose: () 
 
 export function MediaLightbox({
   message,
+  mediaList = [],
+  onSelectMessage,
   onClose,
   onForward,
 }: {
   message: ChatMessage;
+  mediaList?: ChatMessage[];
+  onSelectMessage?: (msg: ChatMessage) => void;
   onClose: () => void;
   onForward?: (msg: ChatMessage) => void;
 }) {
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  const [zoomed, setZoomed] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloaded, setDownloaded] = useState(false);
+
+  const currentIdx = useMemo(
+    () => mediaList.findIndex((m) => m.id === message.id),
+    [mediaList, message.id]
+  );
+  const hasPrev = currentIdx > 0 && Boolean(onSelectMessage);
+  const hasNext = currentIdx >= 0 && currentIdx < mediaList.length - 1 && Boolean(onSelectMessage);
+
+  useEffect(() => {
+    setLoading(true);
+    setFailed(false);
+    setRetryCount(0);
+    setZoomed(false);
+  }, [message.id]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+      else if (e.key === 'ArrowLeft' && hasPrev && onSelectMessage) {
+        onSelectMessage(mediaList[currentIdx - 1]);
+      } else if (e.key === 'ArrowRight' && hasNext && onSelectMessage) {
+        onSelectMessage(mediaList[currentIdx + 1]);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [currentIdx, hasNext, hasPrev, mediaList, onClose, onSelectMessage]);
+
   const rawSrc = message.media?.url || `/api/media/${encodeURIComponent(message.id)}`;
-  const src = isSafeUrl(rawSrc) ? rawSrc : `/api/media/${encodeURIComponent(message.id)}`;
+  const baseSrc = isSafeUrl(rawSrc) ? rawSrc : `/api/media/${encodeURIComponent(message.id)}`;
+  const src = retryCount > 0 ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}r=${retryCount}` : baseSrc;
   const isSticker = message.kind === 'sticker';
   const ext = isSticker ? 'webp' : message.kind === 'video' ? 'mp4' : 'jpg';
-  const downloadName = message.media?.fileName || `${isSticker ? 'sticker' : message.kind}_${message.id.slice(0, 8)}.${ext}`;
+  const downloadName =
+    message.media?.fileName || `${isSticker ? 'sticker' : message.kind}_${message.id.slice(0, 8)}.${ext}`;
+
+  const handleDownload = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      const ok = await downloadMediaUrl(baseSrc, downloadName, message.media?.mimetype);
+      if (ok) {
+        setDownloaded(true);
+        window.setTimeout(() => setDownloaded(false), 1800);
+      }
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/92 p-4"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/94 p-4 select-none"
       onClick={onClose}
     >
       {/* Top Bar */}
       <div
-        className="fixed top-0 left-0 right-0 flex items-center justify-between px-5 py-4 bg-gradient-to-b from-black/80 to-transparent"
+        className="fixed top-0 left-0 right-0 z-10 flex items-center justify-between px-5 py-4 bg-gradient-to-b from-black/85 to-transparent"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="min-w-0 text-white">
@@ -1327,12 +1393,26 @@ export function MediaLightbox({
             {message.fromMe ? 'You' : message.senderName}
           </p>
           <p className="text-[11px] text-white/65 tabular-nums">
-            {isSticker ? 'Sticker · ' : ''}
+            {isSticker ? 'Sticker · ' : message.kind === 'video' ? 'Video · ' : 'Photo · '}
             {formatChatListTime(message.timestamp)} {formatTime(message.timestamp)}
+            {mediaList.length > 1 && currentIdx >= 0
+              ? ` · ${currentIdx + 1} / ${mediaList.length}`
+              : ''}
           </p>
         </div>
 
         <div className="flex items-center gap-2">
+          {!isSticker && message.kind === 'image' && !failed && (
+            <button
+              type="button"
+              onClick={() => setZoomed((z) => !z)}
+              className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors"
+              title={zoomed ? 'Reset zoom' : 'Zoom in'}
+              aria-label={zoomed ? 'Reset zoom' : 'Zoom in'}
+            >
+              {zoomed ? <ZoomOut size={18} /> : <ZoomIn size={18} />}
+            </button>
+          )}
           {onForward && (
             <button
               type="button"
@@ -1347,15 +1427,22 @@ export function MediaLightbox({
               <Forward size={18} />
             </button>
           )}
-          <a
-            href={src}
-            download={downloadName}
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={() => void handleDownload()}
             className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors"
-            title="Download"
+            title={downloaded ? 'Saved!' : 'Download'}
             aria-label="Download"
           >
-            <Download size={18} />
-          </a>
+            {downloading ? (
+              <Loader2 size={18} className="animate-spin" />
+            ) : downloaded ? (
+              <Check size={18} className="text-emerald-300" />
+            ) : (
+              <Download size={18} />
+            )}
+          </button>
           <button
             type="button"
             onClick={onClose}
@@ -1367,29 +1454,123 @@ export function MediaLightbox({
         </div>
       </div>
 
+      {/* Previous / Next Controls */}
+      {hasPrev && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectMessage?.(mediaList[currentIdx - 1]);
+          }}
+          className="fixed left-4 top-1/2 -translate-y-1/2 z-10 flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white hover:bg-white/20 transition-colors"
+          aria-label="Previous media"
+        >
+          <ChevronLeft size={24} />
+        </button>
+      )}
+      {hasNext && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectMessage?.(mediaList[currentIdx + 1]);
+          }}
+          className="fixed right-4 top-1/2 -translate-y-1/2 z-10 flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white hover:bg-white/20 transition-colors"
+          aria-label="Next media"
+        >
+          <ChevronRight size={24} />
+        </button>
+      )}
+
       {/* Main Content */}
       <div
-        className="flex flex-col items-center justify-center max-h-[82vh] max-w-4xl"
+        className="relative flex flex-col items-center justify-center max-h-[82vh] max-w-4xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {isSticker ? (
+        {loading && !failed && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <Loader2 size={32} className="animate-spin text-white/75" />
+          </div>
+        )}
+
+        {failed ? (
+          <div className="flex flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 px-8 py-7 text-center text-white">
+            <ImageOff size={32} className="text-white/60" />
+            <div className="space-y-1">
+              <p className="text-sm font-semibold">Unable to load this {message.kind}</p>
+              <p className="text-xs text-white/65 max-w-xs">
+                The media file may still be downloading from WhatsApp or has expired on the server.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setFailed(false);
+                  setLoading(true);
+                  setRetryCount((n) => n + 1);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] px-4 py-2 text-xs font-semibold text-white transition-colors"
+              >
+                <RotateCcw size={13} />
+                <span>Try again</span>
+              </button>
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => void handleDownload()}
+                className="inline-flex items-center gap-1.5 rounded-full bg-white/12 hover:bg-white/20 px-4 py-2 text-xs font-medium text-white transition-colors"
+              >
+                {downloading ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                <span>{downloaded ? 'Saved' : 'Download'}</span>
+              </button>
+            </div>
+          </div>
+        ) : isSticker ? (
           <div className="sticker-checker flex h-[280px] w-[280px] sm:h-[340px] sm:w-[340px] items-center justify-center rounded-3xl border border-white/15 p-6 shadow-2xl">
             <img
               src={src}
               alt="Sticker preview"
+              onLoad={() => setLoading(false)}
+              onError={() => {
+                setLoading(false);
+                setFailed(true);
+              }}
               className="h-full w-full object-contain drop-shadow-[0_10px_24px_rgba(0,0,0,0.45)]"
             />
           </div>
         ) : message.kind === 'video' ? (
-          <video src={src} controls autoPlay className="max-h-[80vh] rounded-xl shadow-2xl" />
+          <video
+            key={src}
+            src={src}
+            controls
+            autoPlay
+            playsInline
+            onLoadedData={() => setLoading(false)}
+            onCanPlay={() => setLoading(false)}
+            onError={() => {
+              setLoading(false);
+              setFailed(true);
+            }}
+            className="max-h-[80vh] max-w-[90vw] rounded-xl bg-black shadow-2xl"
+          />
         ) : (
           <img
+            key={src}
             src={src}
             alt={message.text || 'Media'}
-            className="max-h-[80vh] rounded-xl object-contain shadow-2xl"
+            onClick={() => setZoomed((z) => !z)}
+            onLoad={() => setLoading(false)}
+            onError={() => {
+              setLoading(false);
+              setFailed(true);
+            }}
+            className={`max-h-[80vh] rounded-xl object-contain shadow-2xl transition-transform duration-200 ${
+              zoomed ? 'scale-150 cursor-zoom-out' : 'cursor-zoom-in'
+            }`}
           />
         )}
-        {isSticker && (
+        {isSticker && !failed && (
           <div className="mt-4 flex items-center gap-2.5">
             {onForward && (
               <button
@@ -1404,17 +1585,24 @@ export function MediaLightbox({
                 <span>Forward sticker</span>
               </button>
             )}
-            <a
-              href={src}
-              download={downloadName}
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={() => void handleDownload()}
               className="inline-flex items-center gap-2 rounded-full bg-white/12 hover:bg-white/20 px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
-              <Download size={14} />
-              <span>Save</span>
-            </a>
+              {downloading ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : downloaded ? (
+                <Check size={14} className="text-emerald-300" />
+              ) : (
+                <Download size={14} />
+              )}
+              <span>{downloaded ? 'Saved' : 'Save'}</span>
+            </button>
           </div>
         )}
-        {!isSticker && message.text && (
+        {!isSticker && message.text && !failed && (
           <p className="mt-3 text-center text-sm text-white/90 max-w-xl">{message.text}</p>
         )}
       </div>

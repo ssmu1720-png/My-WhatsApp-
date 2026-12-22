@@ -8,8 +8,11 @@ import {
   Copy,
   Download,
   Eraser,
+  ExternalLink,
+  FileText,
   Heart,
   Link2,
+  Lock,
   LogOut,
   Pencil,
   Pin,
@@ -17,20 +20,30 @@ import {
   Shield,
   ShieldOff,
   Star,
+  Tag,
   Timer,
   Trash2,
+  Unlock,
   UserMinus,
   UserPlus,
   X,
 } from 'lucide-react';
-import type { ChatMessage, ChatSummary, ContactRecord, GroupDetails } from '../../shared/types.ts';
+import type {
+  ChatLabel,
+  ChatMessage,
+  ChatSummary,
+  ContactRecord,
+  GroupDetails,
+  PresenceInfo,
+} from '../../shared/types.ts';
 import { Avatar } from './Avatar.tsx';
-import { exportChatToTxt, formatTime } from '../lib/format.ts';
+import { exportChatToTxt, formatFileSize, formatLastSeen, formatTime, isSafeUrl } from '../lib/format.ts';
 
 interface InfoDrawerProps {
   chat: ChatSummary;
   messages: ChatMessage[];
   contacts: ContactRecord[];
+  presence?: PresenceInfo;
   onClose: () => void;
   onFetchGroupDetails: (jid: string) => Promise<GroupDetails>;
   onUpdateGroupSubject: (jid: string, subject: string) => Promise<void>;
@@ -59,6 +72,11 @@ interface InfoDrawerProps {
   onDeleteChat: () => Promise<void>;
   onRenameContact?: (jid: string, name: string) => Promise<void>;
   onOpenMedia: (msg: ChatMessage) => void;
+  chatLabels?: ChatLabel[];
+  assignedLabelIds?: string[];
+  onSetChatLabels?: (labelIds: string[]) => Promise<void>;
+  isChatLocked?: boolean;
+  onToggleLockChat?: () => void;
 }
 
 const DISAPPEARING_OPTIONS = [
@@ -72,6 +90,7 @@ export function InfoDrawer({
   chat,
   messages,
   contacts,
+  presence,
   onClose,
   onFetchGroupDetails,
   onUpdateGroupSubject,
@@ -88,6 +107,11 @@ export function InfoDrawer({
   onDeleteChat,
   onRenameContact,
   onOpenMedia,
+  chatLabels = [],
+  assignedLabelIds = [],
+  onSetChatLabels,
+  isChatLocked = false,
+  onToggleLockChat,
 }: InfoDrawerProps) {
   const [groupDetails, setGroupDetails] = useState<GroupDetails | null>(null);
   const [editingSubject, setEditingSubject] = useState(false);
@@ -101,6 +125,7 @@ export function InfoDrawer({
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [sharedTab, setSharedTab] = useState<'media' | 'links' | 'docs'>('media');
 
   useEffect(() => {
     setConfirmClear(false);
@@ -131,6 +156,15 @@ export function InfoDrawer({
   }, [chat.jid, chat.isGroup, chat.name, onFetchGroupDetails]);
 
   const sharedMedia = messages.filter((m) => m.kind === 'image' || m.kind === 'video');
+  const sharedDocs = messages.filter((m) => m.kind === 'document');
+  const sharedLinks = messages.flatMap((m) => {
+    if (!m.text) return [];
+    const matches = m.text.match(/https?:\/\/[^\s<>'"]+/gi) ?? [];
+    return matches
+      .map((u) => u.replace(/[.,;:!?)\]]+$/, ''))
+      .filter((u) => isSafeUrl(u))
+      .map((url) => ({ id: `${m.id}_${url}`, url, senderName: m.senderName, timestamp: m.timestamp }));
+  });
   const starredMessages = messages.filter((m) => m.starred);
   const isMuted = chat.mutedUntil === -1 || chat.mutedUntil > Date.now();
 
@@ -181,6 +215,13 @@ export function InfoDrawer({
             isGroup={chat.isGroup}
             isNewsletter={chat.isNewsletter}
             size="xl"
+            isOnline={
+              !chat.isGroup &&
+              !chat.isNewsletter &&
+              (presence?.state === 'available' ||
+                presence?.state === 'composing' ||
+                presence?.state === 'recording')
+            }
             lazyFetch
           />
           {editingSubject ? (
@@ -251,6 +292,34 @@ export function InfoDrawer({
           {chat.phone && (
             <p className="mt-1 font-mono text-xs tabular-nums text-[#667781] dark:text-[#8696a0]">
               {chat.phone}
+            </p>
+          )}
+          {!chat.isGroup && !chat.isNewsletter && presence && (
+            <p
+              className={`mt-1 inline-flex items-center gap-1.5 text-xs ${
+                presence.state === 'available' ||
+                presence.state === 'composing' ||
+                presence.state === 'recording'
+                  ? 'font-medium text-[var(--wa-accent)]'
+                  : 'text-[#667781] dark:text-[#8696a0]'
+              }`}
+            >
+              {(presence.state === 'available' ||
+                presence.state === 'composing' ||
+                presence.state === 'recording') && (
+                <span className="h-2 w-2 rounded-full bg-[#22c55e]" />
+              )}
+              <span>
+                {presence.state === 'composing'
+                  ? 'typing…'
+                  : presence.state === 'recording'
+                    ? 'recording audio…'
+                    : presence.state === 'available'
+                      ? 'online'
+                      : presence.lastSeen
+                        ? formatLastSeen(presence.lastSeen)
+                        : 'offline'}
+              </span>
             </p>
           )}
           {groupDetails && (
@@ -390,7 +459,60 @@ export function InfoDrawer({
             <Archive size={17} className="text-[#54656f] dark:text-[#8696a0]" />
             <span>{chat.archived ? 'Unarchive chat' : 'Archive chat'}</span>
           </button>
+          {onToggleLockChat && (
+            <button
+              type="button"
+              onClick={onToggleLockChat}
+              className="flex w-full items-center gap-3 px-5 py-3.5 text-sm text-[#111b21] dark:text-[#e9edef] hover:bg-[#f5f6f6] dark:hover:bg-[#202c33]"
+            >
+              {isChatLocked ? (
+                <Unlock size={17} className="text-[var(--wa-accent)]" />
+              ) : (
+                <Lock size={17} className="text-[#54656f] dark:text-[#8696a0]" />
+              )}
+              <span>{isChatLocked ? 'Unlock chat' : 'Lock chat'}</span>
+            </button>
+          )}
         </div>
+
+        {/* Custom Labels / Folders */}
+        {chatLabels.length > 0 && onSetChatLabels && (
+          <div className="bg-white dark:bg-[#111b21] px-5 py-4">
+            <div className="mb-2.5 flex items-center gap-2 text-xs font-medium text-[#667781] dark:text-[#8696a0]">
+              <Tag size={14} />
+              <span>Lists & Folders</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {chatLabels.map((lbl) => {
+                const active = assignedLabelIds.includes(lbl.id);
+                return (
+                  <button
+                    key={lbl.id}
+                    type="button"
+                    onClick={() => {
+                      const next = active
+                        ? assignedLabelIds.filter((id) => id !== lbl.id)
+                        : [...assignedLabelIds, lbl.id];
+                      void onSetChatLabels(next);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      active
+                        ? 'border-transparent text-white'
+                        : 'border-[#d1d7db] bg-transparent text-[#3b4a54] dark:border-[#3b4a54] dark:text-[#d1d7db]'
+                    }`}
+                    style={active ? { backgroundColor: lbl.color } : undefined}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: active ? '#fff' : lbl.color }}
+                    />
+                    <span>{lbl.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Group permissions & invite link */}
         {chat.isGroup && groupDetails && (
@@ -464,32 +586,132 @@ export function InfoDrawer({
           </div>
         )}
 
-        {/* Shared media */}
-        {sharedMedia.length > 0 && (
-          <div className="bg-white dark:bg-[#111b21] px-5 py-4">
-            <div className="flex items-center justify-between text-xs text-[#667781] dark:text-[#8696a0]">
-              <span className="font-medium">Media</span>
-              <span className="tabular-nums">{sharedMedia.length}</span>
-            </div>
-            <div className="mt-3 grid grid-cols-3 gap-1.5">
-              {sharedMedia.slice(-9).reverse().map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => onOpenMedia(m)}
-                  className="aspect-square overflow-hidden rounded-md bg-black/5"
-                >
-                  <img
-                    src={m.media?.url || `/api/media/${encodeURIComponent(m.id)}`}
-                    alt="Shared media"
-                    className="h-full w-full object-cover"
-                    loading="lazy"
-                  />
-                </button>
-              ))}
-            </div>
+        {/* Shared Media, Links & Docs Explorer */}
+        <div className="bg-white dark:bg-[#111b21] px-5 py-4">
+          <div className="mb-3 flex items-center gap-1 rounded-xl bg-[#f0f2f5] p-1 dark:bg-[#202c33]">
+            {(
+              [
+                { id: 'media', label: `Media (${sharedMedia.length})` },
+                { id: 'links', label: `Links (${sharedLinks.length})` },
+                { id: 'docs', label: `Docs (${sharedDocs.length})` },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setSharedTab(t.id)}
+                className={`flex-1 rounded-lg py-1.5 text-[11px] font-semibold transition-colors ${
+                  sharedTab === t.id
+                    ? 'bg-white text-[#111b21] shadow-xs dark:bg-[#111b21] dark:text-[#e9edef]'
+                    : 'text-[#667781] hover:text-[#111b21] dark:text-[#8696a0] dark:hover:text-[#e9edef]'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
-        )}
+
+          {sharedTab === 'media' &&
+            (sharedMedia.length === 0 ? (
+              <p className="py-5 text-center text-xs text-[#667781] dark:text-[#8696a0]">
+                No shared photos or videos yet.
+              </p>
+            ) : (
+              <div className="grid grid-cols-3 gap-1.5">
+                {sharedMedia
+                  .slice(-18)
+                  .reverse()
+                  .map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => onOpenMedia(m)}
+                      className="aspect-square overflow-hidden rounded-lg bg-black/5"
+                    >
+                      {m.kind === 'video' ? (
+                        <video
+                          src={m.media?.url || `/api/media/${encodeURIComponent(m.id)}`}
+                          className="h-full w-full object-cover"
+                          muted
+                          preload="metadata"
+                        />
+                      ) : (
+                        <img
+                          src={m.media?.url || `/api/media/${encodeURIComponent(m.id)}`}
+                          alt="Shared media"
+                          className="h-full w-full object-cover"
+                          loading="lazy"
+                        />
+                      )}
+                    </button>
+                  ))}
+              </div>
+            ))}
+
+          {sharedTab === 'links' &&
+            (sharedLinks.length === 0 ? (
+              <p className="py-5 text-center text-xs text-[#667781] dark:text-[#8696a0]">
+                No shared links yet.
+              </p>
+            ) : (
+              <div className="max-h-56 space-y-2 overflow-y-auto wa-scroll">
+                {sharedLinks
+                  .slice(-25)
+                  .reverse()
+                  .map((lk) => (
+                    <a
+                      key={lk.id}
+                      href={lk.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-start gap-2.5 rounded-xl bg-[#f5f6f6] p-2.5 text-xs hover:bg-[#e9edef] dark:bg-[#202c33] dark:hover:bg-[#2a3942]"
+                    >
+                      <ExternalLink size={14} className="mt-0.5 shrink-0 text-[var(--wa-accent)]" />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-medium text-[#111b21] dark:text-[#e9edef]">
+                          {lk.url}
+                        </p>
+                        <p className="mt-0.5 text-[10.5px] text-[#667781] dark:text-[#8696a0]">
+                          {lk.senderName} · {formatTime(lk.timestamp)}
+                        </p>
+                      </div>
+                    </a>
+                  ))}
+              </div>
+            ))}
+
+          {sharedTab === 'docs' &&
+            (sharedDocs.length === 0 ? (
+              <p className="py-5 text-center text-xs text-[#667781] dark:text-[#8696a0]">
+                No shared documents yet.
+              </p>
+            ) : (
+              <div className="max-h-56 space-y-2 overflow-y-auto wa-scroll">
+                {sharedDocs
+                  .slice(-25)
+                  .reverse()
+                  .map((doc) => (
+                    <a
+                      key={doc.id}
+                      href={doc.media?.url || `/api/media/${encodeURIComponent(doc.id)}`}
+                      download={doc.media?.fileName || 'document'}
+                      className="flex items-center gap-2.5 rounded-xl bg-[#f5f6f6] p-2.5 text-xs hover:bg-[#e9edef] dark:bg-[#202c33] dark:hover:bg-[#2a3942]"
+                    >
+                      <FileText size={16} className="shrink-0 text-[var(--wa-accent)]" />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-medium text-[#111b21] dark:text-[#e9edef]">
+                          {doc.media?.fileName || 'Document'}
+                        </p>
+                        <p className="text-[10.5px] text-[#667781] dark:text-[#8696a0]">
+                          {formatFileSize(doc.media?.fileSize) || 'File'} · {formatTime(doc.timestamp)}
+                        </p>
+                      </div>
+                      <Download size={14} className="shrink-0 opacity-70" />
+                    </a>
+                  ))}
+              </div>
+            ))}
+        </div>
 
         {/* Starred messages */}
         {starredMessages.length > 0 && (

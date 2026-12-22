@@ -14,7 +14,9 @@ import {
   ArrowDown,
   ArrowLeft,
   BarChart3,
+  CalendarClock,
   Camera,
+  Check,
   Download,
   Eye,
   FileAudio,
@@ -23,16 +25,20 @@ import {
   History,
   Image as ImageIcon,
   Info,
+  Loader2,
   Lock,
   MapPin,
   Mic,
   MoreVertical,
   Palette,
   Paperclip,
+  Pencil,
   Phone,
+  Pin,
   Search,
   Send,
   Smile,
+  Sparkles,
   Star,
   Sticker,
   Timer,
@@ -42,7 +48,14 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { ChatMessage, ChatSummary, ContactRecord, PresenceInfo } from '../../shared/types.ts';
+import type {
+  ChatMessage,
+  ChatSummary,
+  ContactRecord,
+  LinkPreviewData,
+  PinnedMessageEntry,
+  PresenceInfo,
+} from '../../shared/types.ts';
 import {
   exportChatToTxt,
   fileToBase64,
@@ -56,6 +69,8 @@ import {
 } from '../lib/format.ts';
 import { WALLPAPER_PRESETS, type AppAppearance } from '../lib/theme.ts';
 import { Avatar } from './Avatar.tsx';
+import { CameraCaptureModal } from './CameraCaptureModal.tsx';
+import { MultiMediaComposerModal, type StagedMediaItem } from './ExtraModals.tsx';
 import type { QuickReplyItem } from './FeatureModals.tsx';
 import { MessageBubble } from './MessageBubble.tsx';
 
@@ -186,6 +201,17 @@ interface ChatPaneProps {
     state: 'composing' | 'recording' | 'paused' | 'subscribe'
   ) => Promise<void>;
   onError: (msg: string) => void;
+  pinnedEntries?: PinnedMessageEntry[];
+  onPinMessage?: (msgId: string, unpin: boolean) => Promise<void>;
+  onRemindMessage?: (msg: ChatMessage) => void;
+  onOpenSchedule?: (draftText: string) => void;
+  onSummarizeChat?: () => void;
+  onGetSmartReplies?: (chatJid: string) => Promise<string[]>;
+  onFetchLinkPreview?: (url: string) => Promise<LinkPreviewData>;
+  onTranslateMessage?: (text: string, lang: string) => Promise<string>;
+  onTranscribeVoiceNote?: (msgId: string, chatJid: string) => Promise<string>;
+  draftText?: string;
+  onDraftChange?: (chatJid: string, text: string) => void;
 }
 
 export function ChatPane({
@@ -221,8 +247,19 @@ export function ChatPane({
   onVotePoll,
   onSendPresence,
   onError,
+  pinnedEntries = [],
+  onPinMessage,
+  onRemindMessage,
+  onOpenSchedule,
+  onSummarizeChat,
+  onGetSmartReplies,
+  onFetchLinkPreview,
+  onTranslateMessage,
+  onTranscribeVoiceNote,
+  draftText = '',
+  onDraftChange,
 }: ChatPaneProps) {
-  const [text, setText] = useState('');
+  const [text, setText] = useState(draftText);
   const [sending, setSending] = useState(false);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
@@ -239,10 +276,18 @@ export function ChatPane({
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [pendingAttachment, setPendingAttachment] = useState<PendingAttachment | null>(null);
+  const [multiItems, setMultiItems] = useState<StagedMediaItem[]>([]);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sendingSticker, setSendingSticker] = useState(false);
+  const [activePinIdx, setActivePinIdx] = useState(0);
+  const [smartReplies, setSmartReplies] = useState<string[]>([]);
+  const [smartRepliesDismissedFor, setSmartRepliesDismissedFor] = useState<string | null>(null);
+  const prevChatJidRef = useRef(chat.jid);
+  const draftTextRef = useRef(draftText);
+  draftTextRef.current = draftText;
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -258,6 +303,11 @@ export function ChatPane({
 
   useEffect(() => {
     void onSendPresence(chat.jid, 'subscribe');
+    const presenceInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void onSendPresence(chat.jid, 'subscribe');
+      }
+    }, 45_000);
     setReplyTo(null);
     setEditingMsg(null);
     setSearchOpen(false);
@@ -267,8 +317,16 @@ export function ChatPane({
     setQuickOpen(false);
     setHeaderMenuOpen(false);
     setPendingAttachment(null);
+    setMultiItems([]);
     setSelectMode(false);
     setSelectedIds([]);
+    setActivePinIdx(0);
+    setSmartReplies([]);
+    if (prevChatJidRef.current !== chat.jid) {
+      prevChatJidRef.current = chat.jid;
+      setText(draftTextRef.current);
+      setSmartRepliesDismissedFor(null);
+    }
     if (!focusMessageId) {
       window.requestAnimationFrame(() => {
         if (scrollRef.current) {
@@ -276,7 +334,55 @@ export function ChatPane({
         }
       });
     }
+    return () => {
+      window.clearInterval(presenceInterval);
+    };
   }, [chat.jid, onSendPresence, focusMessageId]);
+
+  const lastIncomingTextMsg = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.kind !== 'revoked') {
+        if (!m.fromMe && m.kind === 'text' && m.text.trim()) return m;
+        return null;
+      }
+    }
+    return null;
+  }, [messages]);
+
+  useEffect(() => {
+    if (
+      !appearance.smartRepliesEnabled ||
+      !onGetSmartReplies ||
+      !lastIncomingTextMsg ||
+      smartRepliesDismissedFor === lastIncomingTextMsg.id ||
+      chat.isNewsletter
+    ) {
+      setSmartReplies([]);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      void onGetSmartReplies(chat.jid)
+        .then((replies) => {
+          if (!cancelled) setSmartReplies(replies.slice(0, 3));
+        })
+        .catch(() => {
+          if (!cancelled) setSmartReplies([]);
+        });
+    }, 750);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [
+    appearance.smartRepliesEnabled,
+    onGetSmartReplies,
+    lastIncomingTextMsg,
+    smartRepliesDismissedFor,
+    chat.jid,
+    chat.isNewsletter,
+  ]);
 
   useEffect(() => {
     if (!focusMessageId) return;
@@ -375,7 +481,8 @@ export function ChatPane({
 
   const handleTyping = (val: string) => {
     setText(val);
-    if (!editingMsg) {
+    if (!editingMsg) onDraftChange?.(chat.jid, val);
+    if (!editingMsg && appearance.sendTypingIndicators) {
       const now = Date.now();
       if (now - lastTypingSentRef.current > 2400) {
         lastTypingSentRef.current = now;
@@ -419,6 +526,65 @@ export function ChatPane({
     }
   };
 
+  const stageMultipleFiles = async (files: File[]) => {
+    const valid = files.filter((f) => {
+      if (f.size > 20 * 1024 * 1024) {
+        onError(`"${f.name}" exceeds 20 MB limit.`);
+        return false;
+      }
+      return true;
+    }).slice(0, 10);
+    if (valid.length === 0) return;
+    if (valid.length === 1) {
+      await stageFile(valid[0], false);
+      return;
+    }
+    try {
+      const staged: StagedMediaItem[] = await Promise.all(
+        valid.map(async (f, i) => ({
+          id: `${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+          name: f.name || `file-${i + 1}`,
+          mime: f.type || 'application/octet-stream',
+          dataUrl: await fileToBase64(f),
+          kind: f.type.startsWith('video/')
+            ? 'video'
+            : f.type.startsWith('image/')
+              ? 'image'
+              : 'document',
+          caption: i === 0 ? text.trim() : '',
+        }))
+      );
+      setMultiItems(staged);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Could not read selected files.');
+    }
+  };
+
+  const handleSendMultiItems = async () => {
+    if (multiItems.length === 0 || sending) return;
+    setSending(true);
+    try {
+      for (const item of multiItems) {
+        await onSendMessage({
+          chatJid: chat.jid,
+          kind: item.kind,
+          mediaBase64: item.dataUrl,
+          mimetype: item.mime,
+          fileName: item.name,
+          text: item.caption.trim() || undefined,
+        });
+      }
+      setMultiItems([]);
+      setText('');
+      onDraftChange?.(chat.jid, '');
+      window.requestAnimationFrame(scrollToBottom);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to send files.');
+    } finally {
+      setSending(false);
+    }
+  };
+
   const handleSendPendingAttachment = async () => {
     if (!pendingAttachment || sending) return;
     setSending(true);
@@ -435,6 +601,7 @@ export function ChatPane({
       });
       setPendingAttachment(null);
       setText('');
+      onDraftChange?.(chat.jid, '');
       setReplyTo(null);
       window.requestAnimationFrame(scrollToBottom);
     } catch (err) {
@@ -497,11 +664,18 @@ export function ChatPane({
     }
     const trimmed = text.trim();
     if (!trimmed || sending) return;
+    if (editingMsg && trimmed === editingMsg.text.trim()) {
+      setEditingMsg(null);
+      setText(draftTextRef.current);
+      inputRef.current?.focus();
+      return;
+    }
     setSending(true);
     try {
       if (editingMsg) {
         await onEditMessage(chat.jid, editingMsg.id, trimmed);
         setEditingMsg(null);
+        setText(draftTextRef.current);
       } else {
         await onSendMessage({
           chatJid: chat.jid,
@@ -510,20 +684,39 @@ export function ChatPane({
           quotedId: replyTo?.id,
         });
         setReplyTo(null);
+        setText('');
+        onDraftChange?.(chat.jid, '');
       }
-      setText('');
+      setSmartReplies([]);
       void onSendPresence(chat.jid, 'paused');
       window.requestAnimationFrame(scrollToBottom);
       inputRef.current?.focus();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Failed to send message.');
+      onError(err instanceof Error ? err.message : editingMsg ? 'Failed to edit message.' : 'Failed to send message.');
     } finally {
       setSending(false);
     }
   };
 
+  const handleCancelBanner = useCallback(() => {
+    if (editingMsg) {
+      setEditingMsg(null);
+      setText(draftTextRef.current);
+    }
+    setReplyTo(null);
+    inputRef.current?.focus();
+  }, [editingMsg]);
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Escape' && (editingMsg || replyTo)) {
+      e.preventDefault();
+      handleCancelBanner();
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && appearance.enterToSend) {
+      e.preventDefault();
+      void handleSend();
+    } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !appearance.enterToSend) {
       e.preventDefault();
       void handleSend();
     }
@@ -547,15 +740,20 @@ export function ChatPane({
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
-    const f = e.dataTransfer?.files?.[0];
-    if (f) void stageFile(f, false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) void stageMultipleFiles(files);
   };
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>, forceDoc: boolean) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files ?? []);
     e.target.value = '';
     setAttachOpen(false);
-    if (file) void stageFile(file, forceDoc);
+    if (files.length === 0) return;
+    if (forceDoc || files.length === 1) {
+      void stageFile(files[0], forceDoc);
+    } else {
+      void stageMultipleFiles(files);
+    }
   };
 
   const startRecording = async () => {
@@ -699,18 +897,30 @@ export function ChatPane({
 
   const handleEditMsg = useCallback((m: ChatMessage) => {
     setReplyTo(null);
+    setPendingAttachment(null);
     setEditingMsg(m);
     setText(m.text);
-    inputRef.current?.focus();
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        const len = m.text.length;
+        el.setSelectionRange(len, len);
+      }
+    });
   }, []);
 
   const handleDeleteMsg = useCallback(
     (m: ChatMessage, forEveryone: boolean) => {
+      if (editingMsg?.id === m.id) {
+        setEditingMsg(null);
+        setText(draftTextRef.current);
+      }
       void onDeleteMessage(chat.jid, m.id, forEveryone).catch((err) =>
         onError(err instanceof Error ? err.message : 'Failed to delete message.')
       );
     },
-    [chat.jid, onDeleteMessage, onError]
+    [chat.jid, editingMsg?.id, onDeleteMessage, onError]
   );
 
   const handleReactMsg = useCallback(
@@ -738,7 +948,27 @@ export function ChatPane({
     [chat.jid, onVotePoll, onError]
   );
 
+  const handlePinMsg = useCallback(
+    (m: ChatMessage, unpin: boolean) => {
+      if (!onPinMessage) return;
+      void onPinMessage(m.id, unpin).catch((err) =>
+        onError(err instanceof Error ? err.message : 'Failed to update pin.')
+      );
+    },
+    [onPinMessage, onError]
+  );
+
+  const handleTranscribeMsg = useCallback(
+    async (m: ChatMessage) => {
+      if (!onTranscribeVoiceNote) throw new Error('Transcription unavailable.');
+      return onTranscribeVoiceNote(m.id, chat.jid);
+    },
+    [onTranscribeVoiceNote, chat.jid]
+  );
+
+  const pinnedIdSet = useMemo(() => new Set(pinnedEntries.map((p) => p.messageId)), [pinnedEntries]);
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const activePinned = pinnedEntries.length > 0 ? pinnedEntries[activePinIdx % pinnedEntries.length] : null;
 
   return (
     <div
@@ -785,6 +1015,14 @@ export function ChatPane({
               isGroup={chat.isGroup}
               isNewsletter={chat.isNewsletter}
               size="sm"
+              isOnline={
+                appearance.showOnlineBadges &&
+                !chat.isGroup &&
+                !chat.isNewsletter &&
+                (presence?.state === 'available' ||
+                  presence?.state === 'composing' ||
+                  presence?.state === 'recording')
+              }
               lazyFetch
             />
             <div className="min-w-0">
@@ -803,7 +1041,7 @@ export function ChatPane({
                 )}
               </div>
               <p
-                className={`truncate text-[11.5px] leading-tight mt-0.5 ${
+                className={`truncate flex items-center gap-1.5 text-[11.5px] leading-tight mt-0.5 ${
                   chat.blocked
                     ? 'text-red-500 font-medium'
                     : presence?.state === 'composing' ||
@@ -813,13 +1051,30 @@ export function ChatPane({
                       : 'text-[#667781] dark:text-[#8696a0]'
                 }`}
               >
-                {subtitle}
+                {!chat.blocked &&
+                  (presence?.state === 'available' ||
+                    presence?.state === 'composing' ||
+                    presence?.state === 'recording') && (
+                    <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[#22c55e] animate-pulse" />
+                  )}
+                <span className="truncate">{subtitle}</span>
               </p>
             </div>
           </button>
         </div>
 
         <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+          {onSummarizeChat && (
+            <button
+              type="button"
+              onClick={onSummarizeChat}
+              className="flex h-9 w-9 items-center justify-center rounded-full text-[#54656f] dark:text-[#e9edef] hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+              title="Summarize chat"
+              aria-label="Summarize chat"
+            >
+              <Sparkles size={18} strokeWidth={1.9} />
+            </button>
+          )}
           {!chat.isNewsletter && (
             <>
               <button
@@ -932,6 +1187,48 @@ export function ChatPane({
           </div>
         </div>
       </header>
+
+      {/* Pinned Messages Banner */}
+      {activePinned && (
+        <div className="z-10 flex items-center gap-2.5 border-b border-[#e9edef] dark:border-[#1f2a30] bg-[#f7f8fa] dark:bg-[#141c21] px-4 py-2">
+          <Pin size={14} className="shrink-0 text-[var(--wa-accent)] rotate-45" />
+          <button
+            type="button"
+            onClick={() => {
+              jumpToMessage(activePinned.messageId);
+              if (pinnedEntries.length > 1) {
+                setActivePinIdx((i) => (i + 1) % pinnedEntries.length);
+              }
+            }}
+            className="min-w-0 flex-1 text-left"
+          >
+            <p className="text-[11px] font-semibold text-[var(--wa-accent)]">
+              Pinned message
+              {pinnedEntries.length > 1
+                ? ` (${(activePinIdx % pinnedEntries.length) + 1}/${pinnedEntries.length})`
+                : ''}
+            </p>
+            <p className="truncate text-xs text-[#3b4a54] dark:text-[#d1d7db]">
+              {(() => {
+                const pinnedMsg = messageMap.get(activePinned.messageId);
+                if (!pinnedMsg) return 'Pinned message';
+                return pinnedMsg.text || pinnedMsg.media?.fileName || `[${pinnedMsg.kind}]`;
+              })()}
+            </p>
+          </button>
+          {onPinMessage && (
+            <button
+              type="button"
+              onClick={() => void onPinMessage(activePinned.messageId, true)}
+              className="rounded-full p-1 text-[#667781] hover:bg-black/5 dark:hover:bg-white/10"
+              title="Unpin message"
+              aria-label="Unpin message"
+            >
+              <X size={14} />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* In-chat search bar */}
       {searchOpen && (
@@ -1068,6 +1365,13 @@ export function ChatPane({
                   onVotePoll={handleVotePollMsg}
                   onOpenMedia={onOpenMedia}
                   onJumpToMessage={jumpToMessage}
+                  isPinned={pinnedIdSet.has(msg.id)}
+                  onPin={onPinMessage ? handlePinMsg : undefined}
+                  onRemind={onRemindMessage}
+                  linkPreviewsEnabled={appearance.linkPreviewsEnabled}
+                  onFetchLinkPreview={onFetchLinkPreview}
+                  onTranslate={onTranslateMessage}
+                  onTranscribe={onTranscribeVoiceNote ? handleTranscribeMsg : undefined}
                 />
               </div>
             );
@@ -1169,18 +1473,29 @@ export function ChatPane({
 
       {/* Reply / Edit preview banner */}
       {(replyTo || editingMsg) && !pendingAttachment && (
-        <div className="flex items-center justify-between gap-3 border-t border-[#e9edef] dark:border-[#1f2a30] bg-[#f0f2f5] dark:bg-[#141b20] px-3.5 py-2">
+        <div
+          key={editingMsg ? `edit-${editingMsg.id}` : `reply-${replyTo?.id}`}
+          className="animate-banner-in flex items-center justify-between gap-3 border-t border-[#e9edef] dark:border-[#1f2a30] bg-[#f0f2f5] dark:bg-[#141b20] px-3.5 py-2"
+        >
           <div className="min-w-0 flex-1 rounded-xl bg-white/90 dark:bg-[#1f2930] px-3 py-1.5 border-l-4 border-[var(--wa-accent)]">
-            <p className="text-xs font-semibold text-[var(--wa-accent)]">
-              {editingMsg
-                ? 'Editing message'
-                : `Replying to ${
-                    replyTo?.fromMe
-                      ? 'yourself'
-                      : contacts && replyTo?.senderJid
-                        ? resolveContactName(replyTo.senderJid, contacts, replyTo.senderName)
-                        : replyTo?.senderName
-                  }`}
+            <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--wa-accent)]">
+              {editingMsg ? (
+                <>
+                  <Pencil size={12} className="shrink-0" />
+                  <span>Editing message</span>
+                  <span className="ml-auto hidden sm:inline text-[10.5px] font-normal text-[#8696a0]">
+                    Esc to cancel
+                  </span>
+                </>
+              ) : (
+                `Replying to ${
+                  replyTo?.fromMe
+                    ? 'yourself'
+                    : contacts && replyTo?.senderJid
+                      ? resolveContactName(replyTo.senderJid, contacts, replyTo.senderName)
+                      : replyTo?.senderName
+                }`
+              )}
             </p>
             <p className="truncate text-xs text-[#54656f] dark:text-[#aebac1]">
               {(editingMsg || replyTo)?.text || (editingMsg || replyTo)?.kind}
@@ -1188,15 +1503,44 @@ export function ChatPane({
           </div>
           <button
             type="button"
-            onClick={() => {
-              setReplyTo(null);
-              setEditingMsg(null);
-              setText('');
-            }}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#54656f] hover:bg-black/5 dark:hover:bg-white/10"
-            aria-label="Cancel"
+            onClick={handleCancelBanner}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#54656f] hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+            aria-label={editingMsg ? 'Cancel edit' : 'Cancel reply'}
+            title={editingMsg ? 'Cancel edit (Esc)' : 'Cancel reply (Esc)'}
           >
             <X size={17} />
+          </button>
+        </div>
+      )}
+
+      {/* One-Tap AI Smart Replies Bar */}
+      {smartReplies.length > 0 && !editingMsg && !pendingAttachment && !recording && (
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar border-t border-[#e9edef] dark:border-[#1f2a30] bg-[#f7f8fa] dark:bg-[#0f161b] px-3 py-1.5">
+          <Sparkles size={13} className="shrink-0 text-[var(--wa-accent)]" />
+          {smartReplies.map((reply, i) => (
+            <button
+              key={`${i}_${reply}`}
+              type="button"
+              onClick={() => {
+                setSmartReplies([]);
+                handleTyping(reply);
+                inputRef.current?.focus();
+              }}
+              className="shrink-0 rounded-full border border-[#d1d7db] dark:border-[#2a3942] bg-white dark:bg-[#1f2930] px-3 py-1 text-xs font-medium text-[#111b21] dark:text-[#e9edef] hover:border-[var(--wa-accent)] hover:text-[var(--wa-accent)] transition-colors"
+            >
+              {reply}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              if (lastIncomingTextMsg) setSmartRepliesDismissedFor(lastIncomingTextMsg.id);
+              setSmartReplies([]);
+            }}
+            className="ml-auto shrink-0 rounded-full p-1 text-[#8696a0] hover:bg-black/5 dark:hover:bg-white/10"
+            aria-label="Dismiss suggestions"
+          >
+            <X size={13} />
           </button>
         </div>
       )}
@@ -1205,6 +1549,7 @@ export function ChatPane({
       <input
         ref={imageInputRef}
         type="file"
+        multiple
         accept="image/*,video/*"
         className="hidden"
         onChange={(e) => handleFileChange(e, false)}
@@ -1346,7 +1691,9 @@ export function ChatPane({
                           key={emoji}
                           type="button"
                           onClick={() => {
-                            setText((t) => t + emoji);
+                            const next = text + emoji;
+                            setText(next);
+                            if (!editingMsg) onDraftChange?.(chat.jid, next);
                             inputRef.current?.focus();
                           }}
                           className="flex h-8 w-8 items-center justify-center rounded-lg text-lg hover:bg-[#f0f2f5] dark:hover:bg-[#111b21]"
@@ -1406,11 +1753,22 @@ export function ChatPane({
               <div className="wa-menu-shadow absolute bottom-[66px] right-14 z-30 w-52 rounded-2xl border border-[#e9edef] dark:border-[#25323b] bg-white dark:bg-[#1f2930] py-1.5">
                 <button
                   type="button"
+                  onClick={() => {
+                    setAttachOpen(false);
+                    setCameraOpen(true);
+                  }}
+                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-[#111b21] dark:text-[#e9edef] hover:bg-[#f5f6f6] dark:hover:bg-[#141b20]"
+                >
+                  <Camera size={17} className="text-rose-500" />
+                  <span>Camera (photo / video)</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => imageInputRef.current?.click()}
                   className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-[#111b21] dark:text-[#e9edef] hover:bg-[#f5f6f6] dark:hover:bg-[#141b20]"
                 >
                   <ImageIcon size={17} className="text-[var(--wa-accent)]" />
-                  <span>Photo or video</span>
+                  <span>Photos & videos (storage)</span>
                 </button>
                 <button
                   type="button"
@@ -1472,6 +1830,19 @@ export function ChatPane({
                   <UserRound size={17} className="text-sky-500" />
                   <span>Contact card</span>
                 </button>
+                {onOpenSchedule && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAttachOpen(false);
+                      onOpenSchedule(text);
+                    }}
+                    className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm text-[#111b21] dark:text-[#e9edef] hover:bg-[#f5f6f6] dark:hover:bg-[#141b20]"
+                  >
+                    <CalendarClock size={17} className="text-teal-500" />
+                    <span>Schedule message</span>
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -1609,10 +1980,10 @@ export function ChatPane({
                 {!text.trim() && !pendingAttachment && (
                   <button
                     type="button"
-                    onClick={() => imageInputRef.current?.click()}
+                    onClick={() => setCameraOpen(true)}
                     className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#54656f] dark:text-[#aebac1] hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-                    title="Send photo or video"
-                    aria-label="Send photo or video"
+                    title="Open camera"
+                    aria-label="Open camera"
                   >
                     <Camera size={21} strokeWidth={1.8} />
                   </button>
@@ -1621,23 +1992,37 @@ export function ChatPane({
             )}
           </div>
 
-          {/* Circular accent Mic / Send button */}
-          {text.trim() || pendingAttachment ? (
+          {/* Circular accent Mic / Send / Save Edit button */}
+          {editingMsg ? (
             <button
+              key="save-edit"
+              type="button"
+              onClick={() => void handleSend()}
+              disabled={sending || !text.trim()}
+              className="animate-btn-pop flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] text-white shadow-sm transition-colors active:scale-95 disabled:opacity-50"
+              title="Save edit"
+              aria-label="Save edited message"
+            >
+              {sending ? <Loader2 size={20} className="animate-spin" /> : <Check size={22} strokeWidth={2.5} />}
+            </button>
+          ) : text.trim() || pendingAttachment ? (
+            <button
+              key="send"
               type="button"
               onClick={() => void handleSend()}
               disabled={sending}
-              className="flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] text-white shadow-sm transition-colors disabled:opacity-60"
+              className="animate-btn-pop flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] text-white shadow-sm transition-colors active:scale-95 disabled:opacity-60"
               title="Send"
               aria-label="Send message"
             >
-              <Send size={20} className="translate-x-[1px]" />
+              {sending ? <Loader2 size={20} className="animate-spin" /> : <Send size={20} className="translate-x-[1px]" />}
             </button>
           ) : recording ? (
             <button
+              key="send-voice"
               type="button"
               onClick={() => stopRecording(false)}
-              className="flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] text-white shadow-sm transition-colors"
+              className="animate-btn-pop flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] text-white shadow-sm transition-colors active:scale-95"
               title="Send voice message"
               aria-label="Send voice message"
             >
@@ -1645,9 +2030,10 @@ export function ChatPane({
             </button>
           ) : (
             <button
+              key="mic"
               type="button"
               onClick={() => void startRecording()}
-              className="flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] text-white shadow-sm transition-colors"
+              className="animate-btn-pop flex h-[48px] w-[48px] shrink-0 items-center justify-center rounded-full bg-[var(--wa-accent)] hover:bg-[var(--wa-accent-hover)] text-white shadow-sm transition-colors active:scale-95"
               title="Record voice message"
               aria-label="Record voice message"
             >
@@ -1655,6 +2041,46 @@ export function ChatPane({
             </button>
           )}
         </footer>
+      )}
+
+      {multiItems.length > 0 && (
+        <MultiMediaComposerModal
+          items={multiItems}
+          onUpdateCaption={(id, caption) =>
+            setMultiItems((prev) => prev.map((it) => (it.id === id ? { ...it, caption } : it)))
+          }
+          onRemove={(id) => setMultiItems((prev) => prev.filter((it) => it.id !== id))}
+          onSendAll={handleSendMultiItems}
+          onClose={() => setMultiItems([])}
+        />
+      )}
+
+      {cameraOpen && (
+        <CameraCaptureModal
+          title={`Camera · ${chat.name}`}
+          submitLabel="Send"
+          maxVideoSeconds={60}
+          onCapture={async ({ file, kind, caption }) => {
+            try {
+              const base64 = await fileToBase64(file);
+              await onSendMessage({
+                chatJid: chat.jid,
+                kind,
+                mediaBase64: base64,
+                mimetype: file.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg'),
+                fileName: file.name,
+                text: caption || undefined,
+                quotedId: replyTo?.id,
+              });
+              setReplyTo(null);
+              window.requestAnimationFrame(scrollToBottom);
+            } catch (err) {
+              onError(err instanceof Error ? err.message : 'Failed to send captured media.');
+              throw err;
+            }
+          }}
+          onClose={() => setCameraOpen(false)}
+        />
       )}
     </div>
   );

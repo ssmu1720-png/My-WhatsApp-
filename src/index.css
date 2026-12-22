@@ -30,6 +30,11 @@
   --wa-soft-bg-light: #e7fce3;
   --wa-soft-bg-dark: #0a332c;
   --wa-badge-fg: #008069;
+  --wa-app-font: "Playfair Display", Georgia, Cambria, serif;
+  --wa-font-scale: 15px;
+  --wa-bubble-radius: 14px;
+  --wa-wallpaper-dim-light: 0.56;
+  --wa-wallpaper-dim-dark: 0.46;
 }
 
 @layer base {
@@ -41,15 +46,10 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
-    font-family: var(--font-sans);
+    font-family: var(--wa-app-font);
+    font-size: var(--wa-font-scale);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-  }
-
-  h1,
-  .font-luxury {
-    font-family: var(--font-display);
-    letter-spacing: -0.015em;
   }
 
   h1,
@@ -61,7 +61,8 @@
   button,
   a,
   input,
-  textarea {
+  textarea,
+  select {
     font-family: inherit;
   }
 }
@@ -77,20 +78,12 @@
   background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
 }
 
-.sticker-checker {
-  background-color: #161e24;
-  background-image:
-    linear-gradient(45deg, rgba(255, 255, 255, 0.05) 25%, transparent 25%),
-    linear-gradient(-45deg, rgba(255, 255, 255, 0.05) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.05) 75%),
-    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.05) 75%);
-  background-size: 20px 20px;
-  background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
-}
-
 .chat-wallpaper {
   background-color: #efeae2;
-  background-image: linear-gradient(rgba(239, 234, 226, 0.58), rgba(239, 234, 226, 0.58)),
+  background-image: linear-gradient(
+      rgba(239, 234, 226, var(--wa-wallpaper-dim-light)),
+      rgba(239, 234, 226, var(--wa-wallpaper-dim-light))
+    ),
     url("/src/assets/images/chat_wallpaper_light_1797874864739.jpg");
   background-size: 620px auto;
   background-repeat: repeat;
@@ -98,7 +91,10 @@
 
 .dark .chat-wallpaper {
   background-color: #0b141a;
-  background-image: linear-gradient(rgba(11, 20, 26, 0.46), rgba(11, 20, 26, 0.46)),
+  background-image: linear-gradient(
+      rgba(11, 20, 26, var(--wa-wallpaper-dim-dark)),
+      rgba(11, 20, 26, var(--wa-wallpaper-dim-dark))
+    ),
     url("/src/assets/images/chat_wallpaper_dark_1797874865859.jpg");
   background-size: 620px auto;
   background-repeat: repeat;
@@ -147,7 +143,258 @@
 }
 
 .animate-msg-in {
-  animation: msg-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: msg-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes msg-in-out {
+  0% {
+    opacity: 0;
+    transform: translate3d(6px, 8px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-msg-in-out {
+  transform-origin: bottom right;
+  animation: msg-in-out 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes msg-in-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(-6px, 8px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-msg-in-in {
+  transform-origin: bottom left;
+  animation: msg-in-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ack-pop {
+  0% {
+    opacity: 0.2;
+    transform: scale(0.55);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-ack-pop {
+  display: inline-flex;
+  animation: ack-pop 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ack-read {
+  0% {
+    opacity: 0.45;
+    transform: scale(0.72);
+    filter: drop-shadow(0 0 0 rgba(83, 189, 235, 0));
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.26);
+    filter: drop-shadow(0 0 5px rgba(83, 189, 235, 0.65));
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: drop-shadow(0 0 0 rgba(83, 189, 235, 0));
+  }
+}
+
+.animate-ack-read {
+  display: inline-flex;
+  animation: ack-read 380ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ack-pending {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.animate-ack-pending {
+  display: inline-flex;
+  animation: ack-pending 1.2s ease-in-out infinite;
+}
+
+@keyframes picker-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.84);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(-1px) scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-picker-pop {
+  animation: picker-pop 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes reaction-in {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.5);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.12);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-reaction-in {
+  animation: reaction-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes reaction-pop {
+  0% {
+    opacity: 0.4;
+    transform: scale(0.45);
+  }
+  55% {
+    opacity: 1;
+    transform: scale(1.2);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-reaction-pop {
+  animation: reaction-pop 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes reaction-burst {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.45);
+  }
+  25% {
+    opacity: 1;
+    transform: translate(-50%, -14px) scale(1.28);
+  }
+  70% {
+    opacity: 0.95;
+    transform: translate(-50%, -30px) scale(1.08);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -44px) scale(0.9);
+  }
+}
+
+.animate-reaction-burst {
+  animation: reaction-burst 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes edited-flash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(29, 170, 97, 0.5), 0 1px 0.5px rgba(11, 20, 26, 0.13);
+  }
+  45% {
+    box-shadow: 0 0 0 3px rgba(29, 170, 97, 0.38), 0 4px 12px rgba(29, 170, 97, 0.18);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(29, 170, 97, 0), 0 1px 0.5px rgba(11, 20, 26, 0.13);
+  }
+}
+
+.animate-edited-flash {
+  animation: edited-flash 760ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes edited-badge-in {
+  0% {
+    opacity: 0;
+    transform: translateY(2px) scale(0.9);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-edited-badge-in {
+  display: inline-block;
+  animation: edited-badge-in 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes menu-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-menu-pop {
+  animation: menu-pop 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes banner-in {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-banner-in {
+  animation: banner-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes btn-pop {
+  0% {
+    opacity: 0.65;
+    transform: scale(0.76);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-btn-pop {
+  animation: btn-pop 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @keyframes panel-in {
@@ -200,8 +447,38 @@
   animation: eq-bounce 640ms ease-in-out 260ms infinite;
 }
 
+@keyframes status-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-status-in {
+  animation: status-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-msg-in,
+  .animate-msg-in-out,
+  .animate-msg-in-in,
+  .animate-ack-pop,
+  .animate-ack-read,
+  .animate-ack-pending,
+  .animate-picker-pop,
+  .animate-reaction-in,
+  .animate-reaction-pop,
+  .animate-reaction-burst,
+  .animate-edited-flash,
+  .animate-edited-badge-in,
+  .animate-menu-pop,
+  .animate-banner-in,
+  .animate-btn-pop,
+  .animate-status-in,
   .animate-panel-in,
   .animate-vinyl-spin,
   .animate-eq-1,

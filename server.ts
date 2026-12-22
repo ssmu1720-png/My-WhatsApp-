@@ -4,6 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { WhatsAppManager } from './server/waManager.ts';
+import { fetchLinkPreview } from './server/linkPreview.ts';
+import {
+  generateSmartReplies,
+  summarizeMessages,
+  transcribeAudioBuffer,
+  translateText,
+} from './server/ai.ts';
 import type { PrivacySettings } from './shared/types.ts';
 import { createServer as createViteServer } from 'vite';
 
@@ -641,6 +648,32 @@ async function bootstrap(): Promise<void> {
   );
 
   app.get(
+    '/api/storage/stats',
+    handle((_req, res) => {
+      res.json(wa.store.getMediaCacheStats());
+    })
+  );
+
+  app.post(
+    '/api/media/clear-cache',
+    handle((_req, res) => {
+      const result = wa.store.clearMediaCache();
+      res.json({ ok: true, ...result });
+    })
+  );
+
+  app.post(
+    '/api/presence/batch-subscribe',
+    handle(async (req, res) => {
+      const jids = Array.isArray(req.body?.jids)
+        ? req.body.jids.filter((j: unknown): j is string => typeof j === 'string').slice(0, 25)
+        : [];
+      await wa.subscribePresenceBatch(jids);
+      res.json({ ok: true, count: jids.length });
+    })
+  );
+
+  app.get(
     '/api/media/:id',
     handle(async (req, res) => {
       const id = decodeURIComponent(req.params.id);
@@ -649,8 +682,80 @@ async function bootstrap(): Promise<void> {
         res.status(404).json({ error: 'Media unavailable.' });
         return;
       }
-      res.setHeader('Content-Type', found.mime);
+
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(found.path);
+      } catch {
+        res.status(404).json({ error: 'Media unavailable.' });
+        return;
+      }
+
+      const fileSize = stat.size;
+      const mime = found.mime || 'application/octet-stream';
+      const downloadMode = req.query.download === '1';
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (downloadMode) {
+        const mimeExtMap: Record<string, string> = {
+          'image/jpeg': 'jpg',
+          'image/png': 'png',
+          'image/webp': 'webp',
+          'image/gif': 'gif',
+          'video/mp4': 'mp4',
+          'video/webm': 'webm',
+          'video/quicktime': 'mov',
+          'audio/mpeg': 'mp3',
+          'audio/mp4': 'm4a',
+          'audio/ogg': 'ogg',
+          'audio/wav': 'wav',
+          'audio/webm': 'webm',
+          'application/pdf': 'pdf',
+        };
+        const baseMime = mime.split(';')[0].trim().toLowerCase();
+        const fallbackExt = mimeExtMap[baseMime] || 'bin';
+        const rawName = typeof req.query.name === 'string' ? req.query.name : '';
+        const cleaned = rawName
+          .replace(/[/\\:*?"<>|\r\n]+/g, '_')
+          .replace(/^\.+/, '')
+          .trim()
+          .slice(0, 96);
+        const finalName = cleaned
+          ? /\.[a-zA-Z0-9]{2,5}$/.test(cleaned)
+            ? cleaned
+            : `${cleaned}.${fallbackExt}`
+          : `chatdesk_${id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'media'}.${fallbackExt}`;
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${finalName}"; filename*=UTF-8''${encodeURIComponent(finalName)}`
+        );
+      } else {
+        res.setHeader('Content-Disposition', 'inline');
+      }
+
+      const range = req.headers.range;
+      if (range && typeof range === 'string') {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(Number.parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= fileSize) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        fs.createReadStream(found.path, { start, end }).pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(fileSize));
       fs.createReadStream(found.path).pipe(res);
     })
   );
@@ -684,6 +789,251 @@ async function bootstrap(): Promise<void> {
     handle(async (_req, res) => {
       const me = await wa.removeProfilePhoto();
       res.json(me);
+    })
+  );
+
+  app.post(
+    '/api/messages/pin',
+    handle(async (req, res) => {
+      const chatJid = String(req.body?.chatJid ?? '');
+      const messageId = String(req.body?.messageId ?? '');
+      const unpin = Boolean(req.body?.unpin);
+      const durationSec = typeof req.body?.durationSec === 'number' ? req.body.durationSec : 604800;
+      if (!chatJid || !messageId) {
+        res.status(400).json({ error: 'chatJid and messageId are required.' });
+        return;
+      }
+      const pins = await wa.pinMessage(chatJid, messageId, unpin, durationSec);
+      res.json({ ok: true, pins });
+    })
+  );
+
+  app.get(
+    '/api/scheduled',
+    handle((_req, res) => {
+      res.json({ items: wa.listScheduledMessages() });
+    })
+  );
+
+  app.post(
+    '/api/scheduled',
+    handle((req, res) => {
+      const chatJid = String(req.body?.chatJid ?? '');
+      const text = String(req.body?.text ?? '');
+      const scheduledFor = Number(req.body?.scheduledFor ?? 0);
+      const item = wa.scheduleMessage(chatJid, text, scheduledFor);
+      res.json(item);
+    })
+  );
+
+  app.delete(
+    '/api/scheduled/:id',
+    handle((req, res) => {
+      wa.cancelScheduledMessage(String(req.params.id ?? ''));
+      res.json({ ok: true });
+    })
+  );
+
+  app.get(
+    '/api/reminders',
+    handle((_req, res) => {
+      res.json({ items: wa.listReminders() });
+    })
+  );
+
+  app.post(
+    '/api/reminders',
+    handle((req, res) => {
+      const chatJid = String(req.body?.chatJid ?? '');
+      const messageId = String(req.body?.messageId ?? '');
+      const text = String(req.body?.text ?? '');
+      const remindAt = Number(req.body?.remindAt ?? 0);
+      const item = wa.addReminder(chatJid, messageId, text, remindAt);
+      res.json(item);
+    })
+  );
+
+  app.post(
+    '/api/reminders/:id/done',
+    handle((req, res) => {
+      const done = req.body?.done !== false;
+      const item = wa.completeReminder(String(req.params.id ?? ''), done);
+      res.json(item ?? { ok: false });
+    })
+  );
+
+  app.delete(
+    '/api/reminders/:id',
+    handle((req, res) => {
+      wa.deleteReminder(String(req.params.id ?? ''));
+      res.json({ ok: true });
+    })
+  );
+
+  app.get(
+    '/api/labels',
+    handle((_req, res) => {
+      res.json({
+        labels: wa.store.chatLabels,
+        assignments: wa.store.getChatLabelAssignmentsObject(),
+      });
+    })
+  );
+
+  app.post(
+    '/api/labels',
+    handle((req, res) => {
+      const name = String(req.body?.name ?? '');
+      const color = String(req.body?.color ?? '#1daa61');
+      const label = wa.createLabel(name, color);
+      res.json(label);
+    })
+  );
+
+  app.delete(
+    '/api/labels/:id',
+    handle((req, res) => {
+      wa.deleteLabel(String(req.params.id ?? ''));
+      res.json({ ok: true });
+    })
+  );
+
+  app.post(
+    '/api/chats/:jid/labels',
+    handle((req, res) => {
+      const jid = decodeURIComponent(req.params.jid);
+      const labelIds = Array.isArray(req.body?.labelIds) ? req.body.labelIds.map(String) : [];
+      const saved = wa.setChatLabels(jid, labelIds);
+      res.json({ ok: true, labelIds: saved });
+    })
+  );
+
+  app.get(
+    '/api/link-preview',
+    handle(async (req, res) => {
+      const rawUrl = String(req.query.url ?? '').trim();
+      if (!rawUrl || rawUrl.length > 2000) {
+        res.status(400).json({ error: 'A valid url query parameter is required.' });
+        return;
+      }
+      const preview = await fetchLinkPreview(rawUrl);
+      res.json(preview);
+    })
+  );
+
+  app.post(
+    '/api/ai/summarize',
+    handle(async (req, res) => {
+      const chatJid = String(req.body?.chatJid ?? '').trim();
+      if (!chatJid) {
+        res.status(400).json({ error: 'chatJid is required.' });
+        return;
+      }
+      const chat = wa.store.chats.get(chatJid);
+      const msgs = wa.store.getChatMessages(chatJid, 80);
+      const result = await summarizeMessages(
+        chat?.name || wa.store.getDisplayName(chatJid),
+        msgs.map((m) => ({
+          sender: m.senderName || 'Contact',
+          fromMe: m.fromMe,
+          text: m.text || '',
+          timestamp: m.timestamp,
+        }))
+      );
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/ai/smart-replies',
+    handle(async (req, res) => {
+      const chatJid = String(req.body?.chatJid ?? '').trim();
+      if (!chatJid) {
+        res.status(400).json({ error: 'chatJid is required.' });
+        return;
+      }
+      const chat = wa.store.chats.get(chatJid);
+      const msgs = wa.store.getChatMessages(chatJid, 16);
+      const replies = await generateSmartReplies(
+        chat?.name || wa.store.getDisplayName(chatJid),
+        msgs.map((m) => ({
+          sender: m.senderName || 'Contact',
+          fromMe: m.fromMe,
+          text: m.text || '',
+          timestamp: m.timestamp,
+        }))
+      );
+      res.json({ replies });
+    })
+  );
+
+  app.post(
+    '/api/ai/translate',
+    handle(async (req, res) => {
+      const text = String(req.body?.text ?? '');
+      const targetLanguage = String(req.body?.targetLanguage ?? 'English');
+      const translated = await translateText(text, targetLanguage);
+      res.json({ translated });
+    })
+  );
+
+  app.post(
+    '/api/ai/transcribe',
+    handle(async (req, res) => {
+      const messageId = String(req.body?.messageId ?? '').trim();
+      const chatJid = String(req.body?.chatJid ?? '').trim();
+      if (!messageId) {
+        res.status(400).json({ error: 'messageId is required.' });
+        return;
+      }
+      const msg = wa.store.findMessage(messageId, chatJid || undefined);
+      const found = await wa.getOrDownloadMedia(messageId);
+      if (!found) {
+        res.status(404).json({ error: 'Voice note audio is unavailable.' });
+        return;
+      }
+      const buf = await fs.promises.readFile(found.path);
+      const transcript = await transcribeAudioBuffer(buf, msg?.media?.mimetype || found.mime);
+      res.json({ transcript });
+    })
+  );
+
+  app.get(
+    '/api/lock/status',
+    handle((_req, res) => {
+      res.json(wa.store.getLockStatus());
+    })
+  );
+
+  app.post(
+    '/api/lock/set',
+    handle((req, res) => {
+      const pin = String(req.body?.pin ?? '');
+      const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin : undefined;
+      wa.store.setLockPin(pin, currentPin);
+      res.json({ ok: true, enabled: true });
+    })
+  );
+
+  app.post(
+    '/api/lock/verify',
+    handle((req, res) => {
+      const pin = String(req.body?.pin ?? '');
+      const valid = wa.store.verifyLockPin(pin);
+      if (!valid) {
+        res.status(401).json({ ok: false, error: 'Incorrect passcode.' });
+        return;
+      }
+      res.json({ ok: true });
+    })
+  );
+
+  app.post(
+    '/api/lock/disable',
+    handle((req, res) => {
+      const currentPin = String(req.body?.currentPin ?? '');
+      wa.store.disableLockPin(currentPin);
+      res.json({ ok: true, enabled: false });
     })
   );
 
@@ -735,6 +1085,12 @@ async function bootstrap(): Promise<void> {
           candidate?: unknown;
           muted?: boolean;
           videoOff?: boolean;
+          screenSharing?: boolean;
+          handRaised?: boolean;
+          text?: string;
+          emoji?: string;
+          id?: string;
+          timestamp?: number;
         };
 
         if (msg.type === 'ping') {
@@ -754,8 +1110,8 @@ async function bootstrap(): Promise<void> {
             room = new Map();
             rtcRooms.set(roomId, room);
           }
-          if (room.size >= 4 && !room.has(peerId)) {
-            sendJson(socket, { type: 'rtc:error', error: 'Call room is full (max 4 participants).' });
+          if (room.size >= 6 && !room.has(peerId)) {
+            sendJson(socket, { type: 'rtc:error', error: 'Call room is full (max 6 participants).' });
             return;
           }
           const existingPeers = Array.from(room.values()).map((p) => ({
@@ -778,6 +1134,7 @@ async function bootstrap(): Promise<void> {
         if (!joinedRoom || !myPeerId) return;
         const room = rtcRooms.get(joinedRoom);
         if (!room) return;
+        const myEntry = room.get(myPeerId);
 
         if (msg.type === 'rtc:offer' || msg.type === 'rtc:answer' || msg.type === 'rtc:ice') {
           const target = msg.targetPeerId ? room.get(msg.targetPeerId) : undefined;
@@ -785,6 +1142,7 @@ async function bootstrap(): Promise<void> {
             sendJson(target.socket, {
               type: msg.type,
               fromPeerId: myPeerId,
+              name: myEntry?.name || msg.name || 'Guest',
               sdp: msg.sdp,
               candidate: msg.candidate,
             });
@@ -797,7 +1155,40 @@ async function bootstrap(): Promise<void> {
                 fromPeerId: myPeerId,
                 muted: Boolean(msg.muted),
                 videoOff: Boolean(msg.videoOff),
+                screenSharing: Boolean(msg.screenSharing),
+                handRaised: Boolean(msg.handRaised),
               });
+            }
+          }
+        } else if (msg.type === 'rtc:chat') {
+          const text = String(msg.text ?? '').trim().slice(0, 600);
+          if (!text) return;
+          const payload = {
+            type: 'rtc:chat',
+            id: String(msg.id ?? `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+            fromPeerId: myPeerId,
+            name: myEntry?.name || 'Guest',
+            text,
+            timestamp: Date.now(),
+          };
+          for (const p of room.values()) {
+            if (p.peerId !== myPeerId) {
+              sendJson(p.socket, payload);
+            }
+          }
+        } else if (msg.type === 'rtc:reaction') {
+          const emoji = String(msg.emoji ?? '').trim().slice(0, 12);
+          if (!emoji) return;
+          const payload = {
+            type: 'rtc:reaction',
+            id: String(msg.id ?? `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+            fromPeerId: myPeerId,
+            name: myEntry?.name || 'Guest',
+            emoji,
+          };
+          for (const p of room.values()) {
+            if (p.peerId !== myPeerId) {
+              sendJson(p.socket, payload);
             }
           }
         } else if (msg.type === 'rtc:leave') {
